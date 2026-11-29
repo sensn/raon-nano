@@ -4,7 +4,7 @@ use burn::{
     Tensor,
     module::{Module, Param, Quantizer},
     tensor::{
-        DType, Device, Int,
+        DType, Device, Int, IndexingUpdateOp,
         quantization::{Calibration, QuantScheme, ScaleDtype},
     },
 };
@@ -19,6 +19,8 @@ use raon_nano::{
 };
 use tokenizers::Tokenizer;
 
+
+
 /// Special tokens of `chat_template.jinja` (ChatML markers, looked up in the tokenizer).
 /// Written as escape sequences so the bytes on disk are unambiguous.
 const IM_START: &str = "<|im_start|>";
@@ -28,6 +30,144 @@ fn main() {
     // _quantize_and_save();
     chat();
 }
+
+
+//---------GPU SAMPLER Start-------
+/// sample_next_token Helper Function
+/// They pull the 1D logits tensor ([vocab_size]) to the GPU, penalize recently generated tokens, apply 
+/// temperature + Top-P filtering, and return a [1, 1] Int tensor on device:
+fn apply_rep_penalty_gpu(
+    logits: Tensor<1>,
+    generated: &[u32],
+    device: &Device,
+    rep_penalty: f32,
+) -> Tensor<1> {
+    if generated.is_empty() || rep_penalty == 1.0 {
+        return logits;
+    }
+
+    // Collect unique recent token IDs (last 128 tokens)
+    let mut seen = std::collections::HashSet::with_capacity(128);
+    let recent_ids: Vec<i32> = generated
+        .iter()
+        .rev()
+        .take(128)
+        .filter(|&&id| seen.insert(id))
+        .map(|&id| id as i32)
+        .collect();
+
+    if recent_ids.is_empty() {
+        return logits;
+    }
+
+    let indices = Tensor::<1, Int>::from_ints(recent_ids.as_slice(), device);
+
+    // Gather current logit values for those recent tokens on GPU
+    let vals = logits.clone().gather(0, indices.clone());
+
+    // HF repetition penalty: divide positive logits by rep_penalty, multiply negative logits
+    let pos_mask = vals.clone().greater_elem(0.0);
+    let penalized = vals
+        .clone()
+        .div_scalar(rep_penalty)
+        .mask_where(pos_mask.bool_not(), vals.clone().mul_scalar(rep_penalty));
+
+    // Apply delta via scatter-add on GPU (since recent_ids are deduplicated, each index updates once)
+    logits.scatter(0, indices, penalized - vals, IndexingUpdateOp::Add)
+
+}
+
+
+//---------GPU SAMPLER END--------
+/// sample_next_token Helper Function
+/// They pull the 1D logits tensor ([vocab_size]) to the CPU, penalize recently generated tokens, apply 
+/// temperature + Top-P filtering, and return a [1, 1] Int tensor on device:
+fn next_rand_f32(state: &mut u64) -> f32 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state >> 40) as f32 / (1u64 << 24) as f32
+}
+
+fn sample_next_token(
+    logits_1d: Tensor<1>,
+    generated: &[u32],
+    device: &Device,
+    rng_state: &mut u64,
+    temperature: f32,
+    top_p: f32,
+    rep_penalty: f32,
+) -> Tensor<2, Int> {
+    let mut logits: Vec<f32> = logits_1d.into_data().to_vec().unwrap();
+
+    // 1. Apply repetition penalty over the last 128 generated tokens
+    let mut seen = std::collections::HashSet::new();
+    for &id in generated.iter().rev().take(128) {
+        if seen.insert(id) {
+            let idx = id as usize;
+            if idx < logits.len() {
+                if logits[idx] > 0.0 {
+                    logits[idx] /= rep_penalty;
+                } else {
+                    logits[idx] *= rep_penalty;
+                }
+            }
+        }
+    }
+
+    // 2. Greedy fallback if temperature <= 0.0
+    if temperature <= 0.0 {
+        let best_idx = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as i32)
+            .unwrap_or(0);
+        return Tensor::<1, Int>::from_ints([best_idx].as_slice(), device).unsqueeze_dim::<2>(0);
+    }
+
+    // 3. Temperature scaling + Softmax
+    let max_logit = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (i, ((l - max_logit) / temperature).exp()))
+        .collect();
+    let sum: f32 = probs.iter().map(|(_, p)| p).sum();
+    for (_, p) in &mut probs {
+        *p /= sum;
+    }
+
+    // 4. Top-P (nucleus) filtering
+    probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut cumulative = 0.0;
+    let mut cutoff = probs.len();
+    for (i, (_, p)) in probs.iter().enumerate() {
+        cumulative += p;
+        if cumulative >= top_p {
+            cutoff = i + 1;
+            break;
+        }
+    }
+    probs.truncate(cutoff);
+
+    // 5. Sample from the truncated distribution
+    let total_p: f32 = probs.iter().map(|(_, p)| p).sum();
+    let mut r = next_rand_f32(rng_state) * total_p;
+    let mut chosen = probs[0].0 as i32;
+    for (idx, p) in probs {
+        r -= p;
+        if r <= 0.0 {
+            chosen = idx as i32;
+            break;
+        }
+    }
+
+    Tensor::<1, Int>::from_ints([chosen].as_slice(), device).unsqueeze_dim::<2>(0)
+}
+
+
+
 
 /// Commands:
 /// /reset => fresh conversation
@@ -59,6 +199,16 @@ fn chat() {
     let system = "You are a helpful assistant.";
     let mut cache = Cache::new(config.num_hidden_layers);
     let mut turns = 0usize;
+    let mut total_tokens = 0usize;
+    let mut rng_state: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        | 1;
+
+    let temperature = 0.7;
+    let top_p = 0.9;
+    let rep_penalty = 1.12;
     let mut total_tokens = 0usize;
 
     loop {
@@ -101,11 +251,30 @@ fn chat() {
         let input_ids =
             Tensor::<1, Int>::from_ints(ids_i32.as_slice(), &device).unsqueeze_dim::<2>(0);
         // Prefill scores every position; the next token is the last row's argmax.
-        let logits = model.forward(input_ids, None, Some(&mut cache));
-        let prefill_argmax = logits.argmax(2);
-        let mut next_token = prefill_argmax
-            .slice([0..1, (seq_len - 1)..seq_len, 0..1])
-            .reshape([1, 1]);
+       
+     /*   let logits = model.forward(input_ids, None, Some(&mut cache));
+        let vocab_size = logits.dims()[2];
+        let last_logits = logits
+            .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
+            .reshape([vocab_size]);
+        let mut next_token = sample_next_token(
+            last_logits,
+            &[],
+            &device,
+            &mut rng_state,
+            temperature,
+            top_p,
+            rep_penalty,
+        );*/
+        
+                let logits = model.forward(input_ids, None, Some(&mut cache));
+        let vocab_size = logits.dims()[2];
+        let last_logits = logits
+            .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
+            .reshape([vocab_size]);
+        let mut next_token = kernels::argmax(last_logits).reshape([1, 1]);
+
+
         // Fold the prefill graph before decoding: the fused kernel keeps its intermediate buffers
         // alive, and the decode step needs room for its own.
         device.sync().unwrap();
@@ -141,10 +310,34 @@ fn chat() {
             produced += 1;
             total_tokens += 1;
 
-            let logits = model.forward(next_token.clone(), None, Some(&mut cache));
+           // let logits = model.forward(next_token.clone(), None, Some(&mut cache));
 
             // next_token = logits.argmax(2).reshape([1, 1]);
-            next_token = kernels::argmax(logits.squeeze_dims(&[0, 1])).reshape([1, 1]);
+           // next_token = kernels::argmax(logits.squeeze_dims(&[0, 1])).reshape([1, 1]);
+        
+    /*                let logits = model.forward(next_token.clone(), None, Some(&mut cache));
+            let logits_1d = logits.squeeze_dims(&[0, 1]);
+            next_token = sample_next_token(
+                logits_1d,
+                &generated,
+                &device,
+                &mut rng_state,
+                temperature,
+                top_p,
+                rep_penalty,
+            ); */
+            
+                               let logits = model.forward(next_token.clone(), None, Some(&mut cache));
+            let logits_1d = apply_rep_penalty_gpu(
+                logits.squeeze_dims(&[0, 1]),
+                &generated,
+                &device,
+                rep_penalty,
+            );
+            next_token = kernels::argmax(logits_1d).reshape([1, 1]);
+
+
+
         }
 
         let tail: String = tokenizer
