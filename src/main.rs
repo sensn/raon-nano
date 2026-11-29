@@ -36,53 +36,136 @@ fn main() {
 /// sample_next_token Helper Function
 /// They pull the 1D logits tensor ([vocab_size]) to the GPU, penalize recently generated tokens, apply 
 /// temperature + Top-P filtering, and return a [1, 1] Int tensor on device:
-fn apply_rep_penalty_gpu(
-    logits: Tensor<1>,
+struct SamplingConfig {
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+   // rep_penalty: f32,
+    presence_penalty: f32,
+    penalty_window: usize,
+}
+
+fn next_rand_f32(state: &mut u64) -> f32 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state >> 40) as f32 / (1u64 << 24) as f32
+}
+
+fn sample_next_token_gpu(
+    mut logits: Tensor<1>,
     generated: &[u32],
     device: &Device,
-    rep_penalty: f32,
-) -> Tensor<1> {
-    if generated.is_empty() || rep_penalty == 1.0 {
-        return logits;
+    rng_state: &mut u64,
+    cfg: &SamplingConfig,
+) -> Tensor<2, Int> {
+    // 1. GPU Additive Presence Penalty (`logits[id] -= presence_penalty` for seen tokens)
+    if !generated.is_empty() && cfg.presence_penalty != 0.0 && cfg.penalty_window > 0 {
+        let mut seen = std::collections::HashSet::with_capacity(cfg.penalty_window);
+        let recent_ids: Vec<i32> = generated
+            .iter()
+            .rev()
+            .take(cfg.penalty_window)
+            .filter(|&&id| seen.insert(id))
+            .map(|&id| id as i32)
+            .collect();
+
+        if !recent_ids.is_empty() {
+            let count = recent_ids.len();
+            let indices = Tensor::<1, Int>::from_ints(recent_ids.as_slice(), device);
+            let deltas = Tensor::<1>::full([count], -cfg.presence_penalty, device);
+            logits = logits.scatter(0, indices, deltas, IndexingUpdateOp::Add);
+        }
     }
 
-    // Collect unique recent token IDs (last 128 tokens)
-    let mut seen = std::collections::HashSet::with_capacity(128);
-    let recent_ids: Vec<i32> = generated
-        .iter()
-        .rev()
-        .take(128)
-        .filter(|&&id| seen.insert(id))
-        .map(|&id| id as i32)
+  /*  // 1. GPU Repetition Penalty over recent window
+    if !generated.is_empty() && cfg.rep_penalty != 1.0 && cfg.rep_window > 0 {
+        let mut seen = std::collections::HashSet::with_capacity(cfg.rep_window);
+        let recent_ids: Vec<i32> = generated
+            .iter()
+            .rev()
+            .take(cfg.rep_window)
+            .filter(|&&id| seen.insert(id))
+            .map(|&id| id as i32)
+            .collect();
+
+        if !recent_ids.is_empty() {
+            let indices = Tensor::<1, Int>::from_ints(recent_ids.as_slice(), device);
+            let vals = logits.clone().gather(0, indices.clone());
+            let pos_mask = vals.clone().greater_elem(0.0);
+            let penalized = vals
+                .clone()
+                .div_scalar(cfg.rep_penalty)
+                .mask_where(pos_mask.bool_not(), vals.clone().mul_scalar(cfg.rep_penalty));
+            logits = logits.scatter(0, indices, penalized - vals, IndexingUpdateOp::Add);
+        }
+    }
+*/
+       // 2. Fast Greedy Path (uses your custom CubeCL argmax kernel directly on GPU)
+    if cfg.temperature <= 0.0 || cfg.top_k == 1 {
+        return kernels::argmax(logits).reshape([1, 1]);
+    }
+
+    // 3. GPU Temperature Scaling + Top-K Reduction (shrinks 259k vocab -> 64 items on GPU)
+    let vocab_len = logits.dims()[0];
+    let k = cfg.top_k.max(1).min(vocab_len);
+    let scaled = logits.div_scalar(cfg.temperature);
+    let (topk_vals, topk_ids) = scaled.topk_with_indices(k, 0);
+
+    // Pull only K floats + K ints (512 bytes) to CPU for exact Top-P nucleus sampling
+    let vals: Vec<f32> = topk_vals.into_data().try_to_vec::<f32>().unwrap();
+    let ids: Vec<i32> = topk_ids.into_data().try_to_vec::<i32>().unwrap();
+
+    // 4. Softmax over top-K candidates
+    let max_val = vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut candidates: Vec<(i32, f32)> = ids
+        .into_iter()
+        .zip(vals.into_iter())
+        .map(|(id, v)| (id, (v - max_val).exp()))
         .collect();
 
-    if recent_ids.is_empty() {
-        return logits;
+    let sum_exp: f32 = candidates.iter().map(|(_, p)| *p).sum();
+    for (_, p) in &mut candidates {
+        *p /= sum_exp;
     }
 
-    let indices = Tensor::<1, Int>::from_ints(recent_ids.as_slice(), device);
+    // 5. Top-P (Nucleus) Filtering
+    candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    if cfg.top_p < 1.0 {
+        let mut cumulative = 0.0;
+        let mut cutoff = candidates.len();
+        for (i, (_, p)) in candidates.iter().enumerate() {
+            cumulative += *p;
+            if cumulative >= cfg.top_p {
+                cutoff = i + 1;
+                break;
+            }
+        }
+        candidates.truncate(cutoff);
+    }
 
-    // Gather current logit values for those recent tokens on GPU
-    let vals = logits.clone().gather(0, indices.clone());
+    // 6. Multinomial Draw
+    let total_p: f32 = candidates.iter().map(|(_, p)| *p).sum();
+    let mut r = next_rand_f32(rng_state) * total_p;
+    let mut chosen = candidates[0].0;
+    for (id, p) in candidates {
+        r -= p;
+        if r <= 0.0 {
+            chosen = id;
+            break;
+        }
+    }
 
-    // HF repetition penalty: divide positive logits by rep_penalty, multiply negative logits
-    let pos_mask = vals.clone().greater_elem(0.0);
-    let penalized = vals
-        .clone()
-        .div_scalar(rep_penalty)
-        .mask_where(pos_mask.bool_not(), vals.clone().mul_scalar(rep_penalty));
-
-    // Apply delta via scatter-add on GPU (since recent_ids are deduplicated, each index updates once)
-    logits.scatter(0, indices, penalized - vals, IndexingUpdateOp::Add)
-
+    Tensor::<1, Int>::from_ints([chosen].as_slice(), device).unsqueeze_dim::<2>(0)
 }
+
 
 
 //---------GPU SAMPLER END--------
 /// sample_next_token Helper Function
 /// They pull the 1D logits tensor ([vocab_size]) to the CPU, penalize recently generated tokens, apply 
 /// temperature + Top-P filtering, and return a [1, 1] Int tensor on device:
-fn next_rand_f32(state: &mut u64) -> f32 {
+/*fn next_rand_f32(state: &mut u64) -> f32 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
     *state ^= *state << 17;
@@ -167,7 +250,7 @@ fn sample_next_token(
 }
 
 
-
+*/
 
 /// Commands:
 /// /reset => fresh conversation
@@ -194,7 +277,9 @@ fn chat() {
     let stop = |id: u32| id == im_end_id || eos_ids.contains(&id);
 
     println!("raon-1-nano chat - up to {max_output_tokens} new tokens per reply.");
-    println!("Commands: /reset (new conversation), /exit (quit).");
+    println!("Commands: /reset (new conversation), /exit (quit)");
+    println!("Sampler:  /params, /temp <f32>, /pres <f32>, /top_p <f32>, /top_k <usize>");
+    println!("Thinking:  /think");
 
     let system = "You are a helpful assistant.";
     let mut cache = Cache::new(config.num_hidden_layers);
@@ -206,10 +291,15 @@ fn chat() {
         .as_nanos() as u64
         | 1;
 
-    let temperature = 0.7;
-    let top_p = 0.9;
-    let rep_penalty = 1.12;
-    let mut total_tokens = 0usize;
+      let mut sampler = SamplingConfig {
+        temperature: 0.1,
+        top_k: 64,
+        top_p: 0.95,
+        presence_penalty: 1.5,
+       // rep_penalty: 1.12,
+        penalty_window: 256,
+    };
+        let mut enable_thinking = true;
 
     loop {
         let mut line = String::new();
@@ -222,7 +312,7 @@ fn chat() {
         if text.is_empty() {
             continue;
         }
-        match text {
+               match text {
             "/exit" | "/quit" | "exit" | "quit" => break,
             "/reset" => {
                 cache = Cache::new(config.num_hidden_layers);
@@ -231,17 +321,96 @@ fn chat() {
                 println!("(conversation reset)");
                 continue;
             }
+                       "/params" => {
+                println!(
+                    "(temp={}, top_k={}, top_p={}, presence_penalty={}, penalty_window={}, thinking={})",
+                    sampler.temperature,
+                    sampler.top_k,
+                    sampler.top_p,
+                    sampler.presence_penalty,
+                    sampler.penalty_window,
+                    enable_thinking
+                );
+                continue;
+            }
+            "/think" => {
+                enable_thinking = !enable_thinking;
+                println!("(enable_thinking = {enable_thinking})");
+                continue;
+            }
+            s if s.starts_with("/think ") => {
+                match s["/think ".len()..].trim().to_lowercase().as_str() {
+                    "on" | "true" | "1" => {
+                        enable_thinking = true;
+                        println!("(enable_thinking = true)");
+                    }
+                    "off" | "false" | "0" => {
+                        enable_thinking = false;
+                        println!("(enable_thinking = false)");
+                    }
+                    _ => println!("(usage: /think [on|off|true|false])"),
+                }
+                continue;
+            }
+
+            
+            s if s.starts_with("/temp ") => {
+                if let Ok(t) = s["/temp ".len()..].trim().parse::<f32>() {
+                    sampler.temperature = t.max(0.0);
+                    println!("(temperature = {})", sampler.temperature);
+                } else {
+                    println!("(invalid float, e.g. /temp 0.7)");
+                }
+                continue;
+            }
+            s if s.starts_with("/pres ") => {
+                if let Ok(r) = s["/pres ".len()..].trim().parse::<f32>() {
+                    sampler.presence_penalty = r.max(1.0);
+                    println!("(presence_penalty = {})", sampler.presence_penalty);
+                } else {
+                    println!("(invalid float, e.g. /pres 1.12)");
+                }
+                continue;
+            }
+            s if s.starts_with("/top_p ") => {
+                if let Ok(p) = s["/top_p ".len()..].trim().parse::<f32>() {
+                    sampler.top_p = p.clamp(0.01, 1.0);
+                    println!("(top_p = {})", sampler.top_p);
+                } else {
+                    println!("(invalid float, e.g. /top_p 0.9)");
+                }
+                continue;
+            }
+            s if s.starts_with("/top_k ") => {
+                if let Ok(k) = s["/top_k ".len()..].trim().parse::<usize>() {
+                    sampler.top_k = k.max(1);
+                    println!("(top_k = {})", sampler.top_k);
+                } else {
+                    println!("(invalid integer, e.g. /top_k 64)");
+                }
+                continue;
+            }
             _ => {}
         }
 
+     
+
         // ChatML SFT protocol of `chat_template.jinja`, text-only assistant turns.
-        let turn = if turns == 0 {
-            format!(
-                "{IM_START}system\n{system}{IM_END}\n{IM_START}user\n{text}{IM_END}\n{IM_START}assistant\n"
-            )
-        } else {
-            format!("{IM_START}user\n{text}{IM_END}\n{IM_START}assistant\n")
-        };
+             // enable_thinking = false;
+      let assistant_prefix = if enable_thinking {
+          "<think>\n"
+      } else {
+          "<think>\n\n</think>\n\n"
+      };
+
+      let turn = if turns == 0 {
+          format!(
+              "{IM_START}system\n{system}{IM_END}\n{IM_START}user\n{text}{IM_END}\n{IM_START}assistant\n{assistant_prefix}"
+          )
+      } else {
+          format!("{IM_START}user\n{text}{IM_END}\n{IM_START}assistant\n{assistant_prefix}")
+      };
+
 
         let encoding = tokenizer.encode(turn.as_str(), false).unwrap();
         let ids_i32: Vec<i32> = encoding.get_ids().iter().map(|&x| x as i32).collect();
@@ -266,13 +435,23 @@ fn chat() {
             top_p,
             rep_penalty,
         );*/
-        
-                let logits = model.forward(input_ids, None, Some(&mut cache));
+        //GPU SAMPLING FIRST DRAFT//
+    /*            let logits = model.forward(input_ids, None, Some(&mut cache));
         let vocab_size = logits.dims()[2];
         let last_logits = logits
             .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
             .reshape([vocab_size]);
         let mut next_token = kernels::argmax(last_logits).reshape([1, 1]);
+       */ 
+        //
+              let logits = model.forward(input_ids, None, Some(&mut cache));
+      let vocab_size = logits.dims()[2];
+      let last_logits = logits
+          .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
+          .reshape([vocab_size]);
+      let mut next_token =
+          sample_next_token_gpu(last_logits, &[], &device, &mut rng_state, &sampler);
+
 
 
         // Fold the prefill graph before decoding: the fused kernel keeps its intermediate buffers
@@ -327,14 +506,15 @@ fn chat() {
                 rep_penalty,
             ); */
             
-                               let logits = model.forward(next_token.clone(), None, Some(&mut cache));
-            let logits_1d = apply_rep_penalty_gpu(
-                logits.squeeze_dims(&[0, 1]),
-                &generated,
-                &device,
-                rep_penalty,
-            );
-            next_token = kernels::argmax(logits_1d).reshape([1, 1]);
+                                     let logits = model.forward(next_token.clone(), None, Some(&mut cache));
+          let logits_1d = logits.squeeze_dims(&[0, 1]);
+          next_token = sample_next_token_gpu(
+              logits_1d,
+              &generated,
+              &device,
+              &mut rng_state,
+              &sampler,
+          );
 
 
 
