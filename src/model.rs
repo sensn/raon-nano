@@ -3,8 +3,9 @@ use burn::{
     config::Config,
     module::Module,
     nn::{Embedding, EmbeddingConfig},
-    tensor::{s, Bool, Device, Int},
+    tensor::{s, Bool, Device, Int, module},
 };
+use cubecl::quant::scheme::QuantValue;
 
 use crate::{
     kernels,
@@ -26,7 +27,7 @@ pub struct TextModel {
 }
 
 impl TextModel {
-    pub fn forward(
+        pub fn forward(
         &self,
         input_ids: Tensor<2, Int>,
         attention_mask: Option<Tensor<2, Bool>>,
@@ -39,9 +40,17 @@ impl TextModel {
         let hidden_size = embeddings.dims()[1];
         // The lookup kernel emits one flat [batch * seq_len, hidden] matrix; batch is 1 in this
         // chat loop, so the rows are the sequence.
-        let inputs_embeds =
-            kernels::q8_embedding_lookup(embeddings.clone(), input_ids.clone())
-                .reshape([batch_size, seq_len, hidden_size]);
+        let inputs_embeds = match embeddings.dtype() {
+            burn::tensor::DType::QFloat(scheme) if scheme.value == QuantValue::Q8F => {
+                kernels::q8_embedding_lookup(embeddings.clone(), input_ids.clone())
+            }
+            burn::tensor::DType::QFloat(scheme) if scheme.value == QuantValue::Q4F => {
+                kernels::q4_embedding_lookup(embeddings.clone(), input_ids.clone())
+            }
+            _ => module::embedding(embeddings.clone(), input_ids.clone())
+                .reshape([batch_size * seq_len, hidden_size]),
+        }
+        .reshape([batch_size, seq_len, hidden_size]);
 
         // The per-layer embedding table is a function of the token, so the cache does not take
         // part in it. `None` padding mask means "no padding", matching the reference.
@@ -53,7 +62,7 @@ impl TextModel {
             }
             _ => None,
         };
-        let per_layer = self.per_layer_inputs.forward(input_ids, inputs_embeds.clone());
+               let per_layer = self.per_layer_inputs.forward(input_ids, inputs_embeds.clone());
 
         // 4-stream expansion of the residual: [B, T, n, C]
         let mut stream = inputs_embeds
@@ -150,23 +159,34 @@ impl TextForCausalLM {
             .language_model
             .forward(input_ids, attention_mask, past_key_values);
 
-        // `lm_head` is tied to the input embedding, so both come from the same Q8 weight: the
+        // `lm_head` is tied to the input embedding, so both come from the same weight: the
         // kernel for the single decode token, a matmul over the prefill rows.
-        let out = if hidden_states.dims()[1] == 1 {
-            kernels::q8_lm_head(
-                hidden_states,
-                self.language_model.embed_tokens.weight.val(), // (vocab_size, hidden_size)
-            )
+        let embeddings = self.language_model.embed_tokens.weight.val();
+        let scheme = quant_value(&embeddings);
+        let out = if hidden_states.dims()[1] == 1 && scheme == Some(QuantValue::Q8F) {
+            kernels::q8_lm_head(hidden_states, embeddings)
+        } else if hidden_states.dims()[1] == 1 && scheme == Some(QuantValue::Q4F) {
+            kernels::q4_lm_head(hidden_states, embeddings)
         } else {
-            let lm_head = self
-                .language_model
-                .embed_tokens
-                .weight
-                .val()
-                .swap_dims(0, 1); // (hidden_size, vocab_size)
+            // Prefill: the whole sequence's logits come from a matmul, which for a quantized
+            // weight the backend fuses with the dequantize.
+            let lm_head = match scheme {
+                Some(QuantValue::Q8F) | Some(QuantValue::Q4F) => {
+                    embeddings.dequantize().swap_dims(0, 1)
+                }
+                _ => embeddings.swap_dims(0, 1),
+            };
             hidden_states.matmul(lm_head.unsqueeze_dim::<3>(0))
         };
         out
+    }
+}
+
+/// Which quantized value a weight holds, if any.
+fn quant_value(weight: &Tensor<2>) -> Option<QuantValue> {
+    match &weight.dtype() {
+        burn::tensor::DType::QFloat(scheme) => Some(scheme.value),
+        _ => None,
     }
 }
 

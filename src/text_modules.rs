@@ -13,6 +13,7 @@ use burn::{
         s,
     },
 };
+use cubecl::quant::scheme::QuantValue;
 
 use crate::{
     kernels,
@@ -471,6 +472,15 @@ impl RaonMHC {
             0,
         );
 
+        // The selector weight is a `cat` of quantized parameters, so it rides along as QFloat.
+        // Left that way it reaches burn's quantized matmul, whose shared-memory request depends on
+        // the value's storage width: 8 bits fit this device, 4 bits do not. Dequantizing hands the
+        // same contraction to the plain float matmul, which fuses with the dequantize and fits.
+        let weight = match &weight.dtype() {
+            burn::tensor::DType::QFloat(_) => weight.dequantize(),
+            _ => weight,
+        };
+
         // The RMS scale is applied after the selector GEMM (as in the training reference),
         // over the whole flattened [n * C] selector input.
         let inv = (stream
@@ -575,12 +585,29 @@ fn softplus(x: Tensor<4>) -> Tensor<4> {
 /// `seq_len == 1` (decode). Weights that do not divide into 64-wide blocks — the RDA head
 /// projections `b_proj` / `rda_w_proj`, whose `out_dim` is the number of heads — are quantized
 /// per tensor instead and must go through the matmul path even at `seq_len == 1`.
+///
+/// A Q8F weight that is not block-quantized, or any Q4F weight, has no kernel that reads it, so
+/// both take the matmul path against a dequantized copy.
 fn linear_fwd(x: Tensor<3>, weight: Tensor<2>, seq_len: usize) -> Tensor<3> {
-    let block_quantized = matches!(weight.dtype(), burn::tensor::DType::QFloat(scheme) if scheme.block_scale().is_some());
+    // The kernels read 64-wide block-quantized weights: Q8F's four values per word and Q4F's eight
+    // are separate kernels, and neither handles a per-tensor scale.
+    let block_quantized = matches!(&weight.dtype(), burn::tensor::DType::QFloat(scheme)
+        if scheme.value == QuantValue::Q8F && scheme.block_scale().is_some());
+    let q4_block_quantized = matches!(&weight.dtype(), burn::tensor::DType::QFloat(scheme)
+        if scheme.value == QuantValue::Q4F && scheme.block_scale().is_some());
+
     if seq_len == 1 && block_quantized {
         kernels::q8_gemv_partial_sum(x, weight)
+    } else if seq_len == 1 && q4_block_quantized {
+        kernels::q4_gemv_partial_sum(x, weight)
     } else {
-        x.matmul(weight.unsqueeze_dim::<3>(0))
+        // Anything else — a per-tensor Q8, or a Q4F weight being read at prefill — is dequantized
+        // and sent through the plain matmul, which the backend fuses with the dequantize.
+        let w = match &weight.dtype() {
+            burn::tensor::DType::QFloat(_) => weight.dequantize(),
+            _ => weight,
+        };
+        x.matmul(w.unsqueeze_dim::<3>(0))
     }
 }
 
@@ -1060,11 +1087,11 @@ pub struct PerLayerInputs {
     /// `[vocab_size, num_layers * width]`
     pub table: Param<Tensor<2>>,
     /// `[num_layers * width, hidden_size]`
-    embedding_projection: Param<Tensor<2>>,
+    pub embedding_projection: Param<Tensor<2>>,
     projection_norm: RMSNorm,
 
-    num_layers: usize,
-    width: usize,
+    pub num_layers: usize,
+    pub width: usize,
 }
 
 impl PerLayerInputs {
@@ -1074,22 +1101,45 @@ impl PerLayerInputs {
         let num_layers = self.num_layers;
         let width = self.width;
 
-        // RMSNorm(W_mp e) over the per-layer width axis
-        let projected = self
-            .projection_norm
-            .forward(
-                embeddings
-                    .reshape([1, batch_size * seq_len, hidden])
-                    .matmul(self.embedding_projection.val().transpose().unsqueeze_dim::<3>(0))
-                    .squeeze_dim::<2>(0)
-                    .reshape([batch_size, seq_len, num_layers, width]),
-            );
+        // RMSNorm(W_mp e) over the per-layer width axis.
+        //
+        // The projection weight is quantized, so burn's own cuBLAS-family *quantized* matmul is
+        // what a `matmul` would select — and that kernel asks for 143360 B of shared memory this
+        // device does not have (64 KiB per cube). Dequantizing first routes the same contraction
+        // through the *plain float* matmul, which fuses with the dequantize and fits. This is the
+        // same reason the Q8 path dequantizes every prefill weight rather than relying on `q_matmul`.
+        let projection = self.embedding_projection.val();
+        let worked = {
+            let w = match &projection.dtype() {
+                burn::tensor::DType::QFloat(_) => projection.dequantize(),
+                _ => projection,
+            };
+            let out = embeddings
+                .reshape([1, batch_size * seq_len, hidden])
+                .matmul(w.transpose().unsqueeze_dim::<3>(0))
+                .squeeze_dim::<2>(0)
+                .reshape([batch_size, seq_len, num_layers, width]);
+            out
+        };
+        let projected = self.projection_norm.forward(worked);
 
-        // T[token] * sqrt(width) — row gather from the table. Gathering the whole sequence in one
-        // kernel keeps the table as the flat `[vocab, L*W]` weight the checkpoint ships it as,
-        // dequantized to a `[n, L*W]` output rather than held per token.
-        let rows = kernels::q8_ple_lookup(self.table.val(), input_ids)
-            .reshape([batch_size, seq_len, num_layers, width]);
+        // T[token] * sqrt(width) — row gather from the table. Each loaded value picks its
+        // kernel: q8's four-per-word packing and q4's eight-per-word are separate, and both emit
+        // the flat `[n, L*W]` rows rather than holding the table per token.
+        let rows = match self.table.val().dtype() {
+            burn::tensor::DType::QFloat(scheme) if scheme.value == QuantValue::Q8F => {
+                kernels::q8_ple_lookup(self.table.val(), input_ids)
+            }
+            burn::tensor::DType::QFloat(scheme) if scheme.value == QuantValue::Q4F => {
+                kernels::q4_ple_lookup(self.table.val(), input_ids)
+            }
+            _ => self
+                .table
+                .val()
+                .dequantize()
+                .select(0, input_ids.reshape([batch_size * seq_len])),
+        }
+        .reshape([batch_size, seq_len, num_layers, width]);
 
         (projected + rows * (width as f32).sqrt()) * (1.0 / 2.0f32.sqrt())
     }

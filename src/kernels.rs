@@ -284,6 +284,226 @@ fn q8_lm_head_kernel(
 }
 
 
+/// The Q4 counterpart of [`q8_embedding_lookup_kernel`].
+///
+/// Its weights are [`QuantValue::Q4F`] packed, so the layout differs in three places:
+/// * **eight** values live in a `u32` word rather than four, each a 4-bit field
+/// * the values of *every* row precede the scales, rather than each row carrying its own
+/// * a row covers `dim / 8` words rather than `dim / 4`
+///
+/// [`QuantValue::Q4F`]: cubecl::quant::scheme::QuantValue::Q4F
+#[cube(launch)]
+fn q4_embedding_lookup_kernel(
+    table: &Tensor<u32>,      // [vocab_size * dim / 8] packed Q4F words, flat
+    ids: &Tensor<i32>,        // [n]
+    scales: &Tensor<f32>,     // [vocab_size * dim / 64], behind every row's values
+    output: &mut Tensor<f32>, // [n, dim]
+    #[comptime] dim: usize,   // dim
+) {
+    let pos = ABSOLUTE_POS;
+    if pos < output.len() {
+        let row = pos / dim;
+        let col = pos % dim;
+        let id = ids[row];
+        // Q4F: eight 4-bit values per word, so a row is dim / 8 words wide.
+        let words_per_row = dim / 8;
+        let word_idx = usize::cast_from(id) * words_per_row + col / 8;
+        let word = table[word_idx];
+        // col 0 -> 0 shift, col 1 -> 4, ... col 7 -> 28.
+        let shift = u32::cast_from(col % 8) * 4u32;
+        // Four bits, so the mask is 0xF. The field is sign-extended by lifting it into the top
+        // nibble and arithmetically shifting back, which `as i8` does for us.
+        let raw = ((word >> shift) & 15u32) as u8;
+        let signed = ((raw << 4) as i8) >> 4;
+        // The scales sit behind the whole value block, one per 64-wide block of a row, so the
+        // row stride is `dim / 64` — the same index arithmetic the q8 kernel uses.
+        let scale_idx = usize::cast_from(id) * (dim / 64) + col / 64;
+        output[pos] = f32::cast_from(signed) * scales[scale_idx];
+    }
+}
+
+/// The Q4 counterpart of [`q8_gemv_kernel`]. See [`q4_embedding_lookup_kernel`] for the layout
+/// notes; the scale index is the only other difference, since a weight is `[in_dim, out_dim]`
+/// and each of its `out_dim / 64` blocks of a row carries one scale.
+#[cube(launch)]
+fn q4_gemv_kernel(
+    hidden_states: &Tensor<f32>, // [in_dim]
+    weights: &Tensor<u32>,       // [in_dim, out_dim / 8] packed Q4F words
+    scales: &Tensor<f32>,        // [in_dim, out_dim / 64]
+    output: &mut Tensor<f32>,    // [out_dim]
+    #[comptime] in_dim: usize,
+    #[comptime] out_dim: usize,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos >= output.len() {
+        terminate!()
+    }
+    let shift = u32::cast_from(pos % 8) * 4u32;
+    let col = pos / 8; // Q4F: 8 units per word
+    let words_per_row = out_dim / 8;
+    let mut acc = 0.0f32;
+    let num_scales = out_dim / 64;
+    let scale_col = pos / 64;
+    let u = 8usize;
+    for blk in 0..(in_dim / u) {
+        #[unroll]
+        for j in 0..u {
+            let row = blk * u + j;
+            let word_idx = row * words_per_row + col;
+            let word = weights[word_idx];
+            let raw = ((word >> shift) & 15u32) as u8;
+            let signed = ((raw << 4) as i8) >> 4;
+            let scale_idx = row * num_scales + scale_col;
+            acc += f32::cast_from(signed) * hidden_states[row] * scales[scale_idx];
+        }
+    }
+    output[pos] = acc;
+}
+
+/// The Q4 counterpart of [`q8_gemv_partial_sum_kernel`].
+#[cube(launch)]
+fn q4_gemv_partial_sum_kernel(
+    hidden_states: &Tensor<f32>, // [in_dim]
+    weights: &Tensor<u32>,       // [in_dim, out_dim / 8] packed Q4F words
+    scales: &Tensor<f32>,        // [in_dim, out_dim / 64]
+    output: &mut Tensor<f32>,    // [num_splits, out_dim]
+    #[comptime] in_dim: usize,
+    #[comptime] out_dim: usize,
+    #[comptime] num_splits: usize,
+) {
+    let pos = usize::cast_from(CUBE_POS_X * 256 + UNIT_POS); // 0..out_dim-1, the output idx
+    if pos >= out_dim {
+        terminate!()
+    }
+    let split = usize::cast_from(CUBE_POS_Y);
+
+    let chunk_size = in_dim / num_splits;
+    let row_start = chunk_size * split;
+
+    let words_per_row = out_dim / 8;
+    let mut acc = 0.0f32;
+    let num_scales = out_dim / 64;
+
+    let shift = u32::cast_from(pos % 8) * 4u32;
+    let col = pos / 8; // Q4F
+    let scale_col = pos / 64;
+    let u = 8usize;
+    for blk in 0..(chunk_size / u) {
+        #[unroll]
+        for j in 0..u {
+            let i = row_start + blk * u + j;
+            let word_idx = words_per_row * i + col;
+            let word = weights[word_idx];
+            let raw = ((word >> shift) & 15u32) as u8;
+            let signed = ((raw << 4) as i8) >> 4;
+            let scale_idx = i * num_scales + scale_col;
+            acc += f32::cast_from(signed) * hidden_states[i] * scales[scale_idx];
+        }
+    }
+
+    output[out_dim * split + pos] = acc;
+}
+
+/// The Q4 counterpart of [`q8_gemv_sum_reduction_kernel`]: the reduction over split
+/// partials, which is dtype-agnostic because every split holds dequantized f32.
+#[cube(launch)]
+fn q4_gemv_sum_reduction_kernel(
+    input: &Tensor<f32>,      // [num_splits, dim]
+    output: &mut Tensor<f32>, // [dim]
+    #[comptime] dim: usize,
+    #[comptime] num_splits: usize,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos >= dim {
+        terminate!()
+    }
+    let mut acc = 0.0f32;
+    #[unroll]
+    for i in 0..num_splits {
+        acc += input[dim * i + pos];
+    }
+    output[pos] = acc;
+}
+
+/// A Q4 GEMV over a **whole sequence** rather than a single row: the prefill analogue of
+/// [`q4_gemv_partial_sum_kernel`].
+///
+/// Its weights are `[out_dim, in_dim]` — the checkpoint layout — so the contraction runs down the
+/// weight's columns while the output axis runs down its rows. Each row is `in_dim / 8` packed Q4F
+/// words and `in_dim / 64` scales, and the activation is `[1, rows, in_dim]` with an output of
+/// `[1, rows, out_dim]`. burn's own quantized matmul cannot be reached here: it asks for more
+/// shared memory than this device has, so this kernel reads the packed weight directly and never
+/// dequantizes it into a full buffer.
+#[cube(launch)]
+fn q4_gemv_seq_kernel(
+    hidden_states: &Tensor<f32>, // [rows, in_dim]
+    weights: &Tensor<u32>,       // [out_dim, in_dim / 8] packed Q4F words
+    scales: &Tensor<f32>,        // [out_dim, in_dim / 64]
+    output: &mut Tensor<f32>,    // [rows, out_dim]
+    #[comptime] in_dim: usize,
+    #[comptime] out_dim: usize,
+) {
+    let pos = usize::cast_from(CUBE_POS_X * 256 + UNIT_POS); // 0..out_dim-1
+    if pos >= out_dim {
+        terminate!()
+    }
+    let row = usize::cast_from(CUBE_POS_Y); // 0..rows-1
+
+    // The contraction is over the weight's columns, so a 64-wide block has one scale.
+    let words_per_row = in_dim / 8;
+    let num_scales = in_dim / 64;
+
+    let mut acc = 0.0f32;
+    for i in 0..in_dim {
+        // `pos` indexes the weight's rows (the output axis) and `i` its columns.
+        let word_idx = words_per_row * pos + i / 8;
+        let shift = u32::cast_from(i % 8) * 4u32;
+        let word = weights[word_idx];
+        let raw = ((word >> shift) & 15u32) as u8;
+        let signed = ((raw << 4) as i8) >> 4;
+        let scale_idx = pos * num_scales + i / 64;
+        acc += f32::cast_from(signed) * hidden_states[row * in_dim + i] * scales[scale_idx];
+    }
+
+    output[row * out_dim + pos] = acc;
+}
+
+/// The Q4 counterpart of [`q8_lm_head_kernel`].
+#[cube(launch)]
+fn q4_lm_head_kernel(
+    hidden_states: &Tensor<f32>, // [dim]
+    embeddings: &Tensor<u32>,    // [vocab_size * dim / 8] packed Q4F words, flat
+    scales: &Tensor<f32>,        // [vocab_size * dim / 64]
+    output: &mut Tensor<f32>,    // [vocab_size]
+    #[comptime] dim: usize,
+) {
+    let plane_dim = usize::cast_from(PLANE_DIM);
+    let lane = usize::cast_from(UNIT_POS_PLANE);
+    let row = ABSOLUTE_POS / plane_dim;
+    if row >= output.len() {
+        terminate!()
+    }
+    let words_per_row = dim / 8; // Q4F
+    let scales_per_row = dim / 64;
+
+    let mut acc = 0.0f32;
+    for k in 0..(dim / plane_dim) {
+        let col = k * plane_dim + lane;
+        let word_idx = words_per_row * row + col / 8;
+        let shift = u32::cast_from(col % 8) * 4u32;
+        let word = embeddings[word_idx];
+        let raw = ((word >> shift) & 15u32) as u8;
+        let signed = ((raw << 4) as i8) >> 4;
+        let scale_idx = row * scales_per_row + col / 64;
+        let scale = scales[scale_idx];
+        acc += f32::cast_from(signed) * hidden_states[col] * scale;
+    }
+    let total = plane_sum(acc);
+    if lane == 0 {
+        output[row] = total;
+    }
+}
+
 // Will launch vocab_size / num_scans units
 // e.g. vocab_size = 248320
 // num_scans = 8
@@ -384,6 +604,18 @@ pub trait CustomKernels: Backend {
         TensorSpec::new(Shape::from([n, dim]), DType::F32)
     })]
     fn q8_ple_lookup(table: QuantizedTensor<Self>, ids: IntTensor<Self>) -> FloatTensor<Self>;
+    #[fusion(meta=|table: &TensorSpec, ids: &TensorSpec| {
+        let n = ids.shape.num_elements();
+        let [_v, dim] = table.shape.dims::<2>();
+        TensorSpec::new(Shape::from([n, dim]), DType::F32)
+    })]
+    fn q4_embedding_lookup(table: QuantizedTensor<Self>, ids: IntTensor<Self>) -> FloatTensor<Self>;
+    #[fusion(meta=|table: &TensorSpec, ids: &TensorSpec| {
+        let n = ids.shape.num_elements();
+        let [_v, dim] = table.shape.dims::<2>();
+        TensorSpec::new(Shape::from([n, dim]), DType::F32)
+    })]
+    fn q4_ple_lookup(table: QuantizedTensor<Self>, ids: IntTensor<Self>) -> FloatTensor<Self>;
     #[fusion(meta=|_hidden_states: &TensorSpec, weights: &TensorSpec| {
         let [_in_dim, out_dim] = weights.shape.dims::<2>();
         TensorSpec::new(Shape::from([out_dim]), DType::F32)
@@ -397,6 +629,32 @@ pub trait CustomKernels: Backend {
         TensorSpec::new(Shape::from([out_dim]), DType::F32)
     })]
     fn q8_gemv_partial_sum(
+        hidden_states: FloatTensor<Self>,
+        weights: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self>;
+    #[fusion(meta=|_hidden_states: &TensorSpec, weights: &TensorSpec| {
+        let [_in_dim, out_dim] = weights.shape.dims::<2>();
+        TensorSpec::new(Shape::from([out_dim]), DType::F32)
+    })]
+    fn q4_gemv(
+        hidden_states: FloatTensor<Self>,
+        weights: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self>;
+    #[fusion(meta=|_hidden_states: &TensorSpec, weights: &TensorSpec| {
+        let [_in_dim, out_dim] = weights.shape.dims::<2>();
+        TensorSpec::new(Shape::from([out_dim]), DType::F32)
+    })]
+    fn q4_gemv_partial_sum(
+        hidden_states: FloatTensor<Self>,
+        weights: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self>;
+    #[fusion(meta=|hidden_states: &TensorSpec, weights: &TensorSpec| {
+        // The weight is `[out_dim, in_dim]` and the activation `[1, rows, in_dim]`.
+        let [out_dim, in_dim] = weights.shape.dims::<2>();
+        let rows = hidden_states.shape.num_elements() / in_dim;
+        TensorSpec::new(Shape::from([rows * out_dim]), DType::F32)
+    })]
+    fn q4_gemv_seq(
         hidden_states: FloatTensor<Self>,
         weights: QuantizedTensor<Self>,
     ) -> FloatTensor<Self>;
@@ -418,6 +676,15 @@ pub trait CustomKernels: Backend {
         TensorSpec::new(Shape::from([vocab_size]), DType::F32)
     })]
     fn q8_lm_head(
+        hidden_states: FloatTensor<Self>,
+        embeddings: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self>;
+
+    #[fusion(meta=|_hidden_states: &TensorSpec, embeddings: &TensorSpec|{
+        let [vocab_size, _dim] = embeddings.shape.dims::<2>();
+        TensorSpec::new(Shape::from([vocab_size]), DType::F32)
+    })]
+    fn q4_lm_head(
         hidden_states: FloatTensor<Self>,
         embeddings: QuantizedTensor<Self>,
     ) -> FloatTensor<Self>;
@@ -470,6 +737,39 @@ impl CustomKernels for CubeBackend {
 
         output
     }
+
+    fn q4_embedding_lookup(
+        table: QuantizedTensor<Self>,
+        ids: IntTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let (values, scales) = table
+            .quantized_handles()
+            .expect("Embedding table must be QFloat");
+        let client = values.client.clone();
+        let device = values.device.clone();
+
+        let [_vocab, dim] = table.shape().dims::<2>();
+        let [_b, n] = ids.shape().dims::<2>();
+
+        // Have to import burn::backend::ops:FloatTensorOps
+        let output = Self::float_empty(Shape::from([n, dim]), &device, FloatDType::F32);
+        let num_elements = (n * dim) as u32;
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static(num_elements.div_ceil(cube_dim.x), 1, 1);
+
+        q4_embedding_lookup_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            values.into_tensor_arg(),
+            ids.into_tensor_arg(),
+            scales.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            dim,
+        );
+
+        output
+    }
     fn q8_ple_lookup(
         table: QuantizedTensor<Self>,
         ids: IntTensor<Self>,
@@ -490,6 +790,38 @@ impl CustomKernels for CubeBackend {
         let cube_count = CubeCount::Static(num_elements.div_ceil(cube_dim.x), 1, 1);
 
         q8_embedding_lookup_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            values.into_tensor_arg(),
+            ids.into_tensor_arg(),
+            scales.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            row_width,
+        );
+
+        output
+    }
+
+    fn q4_ple_lookup(
+        table: QuantizedTensor<Self>,
+        ids: IntTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let (values, scales) = table
+            .quantized_handles()
+            .expect("PLE table must be QFloat");
+        let client = values.client.clone();
+        let device = values.device.clone();
+
+        let [_vocab, row_width] = table.shape().dims::<2>();
+        let [_b, n] = ids.shape().dims::<2>();
+
+        let output = Self::float_empty(Shape::from([n, row_width]), &device, FloatDType::F32);
+        let num_elements = (n * row_width) as u32;
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static(num_elements.div_ceil(cube_dim.x), 1, 1);
+
+        q4_embedding_lookup_kernel::launch(
             &client,
             cube_count,
             cube_dim,
@@ -573,6 +905,113 @@ impl CustomKernels for CubeBackend {
         reduced
     }
 
+    fn q4_gemv(
+        hidden_states: FloatTensor<Self>,
+        weights: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let (values, scales) = weights.quantized_handles().expect("weights must be QFloat");
+        let client = values.client.clone();
+        let device = values.device.clone();
+
+        let [in_dim, out_dim] = weights.shape().dims::<2>();
+        let output = Self::float_empty(Shape::from([out_dim]), &device, FloatDType::F32);
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static((out_dim as u32).div_ceil(cube_dim.x), 1, 1);
+
+        q4_gemv_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            hidden_states.into_tensor_arg(),
+            values.into_tensor_arg(),
+            scales.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            in_dim,
+            out_dim,
+        );
+        output
+    }
+
+    fn q4_gemv_partial_sum(
+        hidden_states: FloatTensor<Self>,
+        weights: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let (values, scales) = weights.quantized_handles().expect("weights must be QFloat");
+        let client = values.client.clone();
+        let device = values.device.clone();
+
+        // Same split formula as the q8 kernel: the 2-D dispatch lands one row of partials per
+        // split, and the reduction over splits is what folds them back into one row.
+        let [in_dim, out_dim] = weights.shape().dims::<2>();
+        let num_splits = (25_000 / out_dim).clamp(1, (in_dim / 80).max(1));
+        let output =
+            Self::float_empty(Shape::from([num_splits, out_dim]), &device, FloatDType::F32);
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count =
+            CubeCount::Static((out_dim as u32).div_ceil(cube_dim.x), num_splits as u32, 1);
+
+        q4_gemv_partial_sum_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            hidden_states.into_tensor_arg(),
+            values.into_tensor_arg(),
+            scales.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            in_dim,
+            out_dim,
+            num_splits,
+        );
+        let reduced = Self::float_empty(Shape::from([out_dim]), &device, FloatDType::F32);
+        let reduce_count = CubeCount::Static((out_dim as u32).div_ceil(cube_dim.x), 1, 1);
+
+        q4_gemv_sum_reduction_kernel::launch(
+            &client,
+            reduce_count,
+            cube_dim,
+            output.into_tensor_arg(),
+            reduced.clone().into_tensor_arg(),
+            out_dim,
+            num_splits,
+        );
+        reduced
+    }
+    fn q4_gemv_seq(
+        hidden_states: FloatTensor<Self>,
+        weights: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let (values, scales) = weights.quantized_handles().expect("weights must be QFloat");
+        let client = values.client.clone();
+        let device = values.device.clone();
+
+        // The weight is `[out_dim, in_dim]` and the activation `[1, rows, in_dim]`, so the
+        // contraction axis and the row count both come from the activation's own inner dim.
+        let [out_dim, _weight_in_dim] = weights.shape().dims::<2>();
+        let [batch, rows, in_dim] = hidden_states.shape().dims::<3>();
+        let _ = batch;
+        let output = Self::float_empty(Shape::from([rows * out_dim]), &device, FloatDType::F32);
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static(
+            (out_dim as u32).div_ceil(cube_dim.x),
+            rows as u32,
+            1,
+        );
+
+        q4_gemv_seq_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            hidden_states.into_tensor_arg(),
+            values.into_tensor_arg(),
+            scales.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            in_dim,
+            out_dim,
+        );
+
+        output
+    }
+
     fn gate_proj(
         hidden_states: FloatTensor<Self>,
         w_b: FloatTensor<Self>,
@@ -627,6 +1066,38 @@ impl CustomKernels for CubeBackend {
         let cube_count = CubeCount::Static((num_units as u32).div_ceil(cube_dim.x), 1, 1);
 
         q8_lm_head_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            hidden_states.into_tensor_arg(),
+            values.into_tensor_arg(),
+            scales.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            dim,
+        );
+
+        output
+    }
+
+    fn q4_lm_head(
+        hidden_states: FloatTensor<Self>,
+        embeddings: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let (values, scales) = embeddings
+            .quantized_handles()
+            .expect("Embeddings must be Q4F quantized!");
+        let client = values.client.clone();
+        let device = values.device.clone();
+        let [vocab_size, dim] = embeddings.shape().dims::<2>();
+        let output = Self::float_empty(Shape::from([vocab_size]), &device, FloatDType::F32);
+
+        //let num_units = vocab_size * 64;
+        let plane_size = (client.properties().hardware.plane_size_max as usize).max(1);
+        let num_units = vocab_size * plane_size;
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static((num_units as u32).div_ceil(cube_dim.x), 1, 1);
+
+        q4_lm_head_kernel::launch(
             &client,
             cube_count,
             cube_dim,
@@ -757,6 +1228,90 @@ pub fn q8_gemv_partial_sum(
 
 pub fn q8_lm_head(hidden_states: burn::Tensor<3>, embeddings: burn::Tensor<2>) -> burn::Tensor<3> {
     let out = <Dispatch as CustomKernels>::q8_lm_head(
+        hidden_states.squeeze_dims::<1>(&[0, 1]).into_dispatch(),
+        embeddings.into_dispatch(),
+    );
+    let out = burn::Tensor::<1>::from_dispatch(out);
+    out.unsqueeze_dims::<3>(&[0, 1])
+}
+
+/// The Q4 counterpart of [`q8_embedding_lookup`], for `QuantValue::Q4F` tables.
+///
+/// Its weights are packed eight values per `u32` word, and the scales sit behind the whole value
+/// block rather than per row, which is what the q8 kernel's address arithmetic assumes differently.
+pub fn q4_embedding_lookup(
+    embeddings: burn::Tensor<2>,
+    input_ids: burn::Tensor<2, burn::tensor::Int>,
+) -> burn::Tensor<2> {
+    let out = <Dispatch as CustomKernels>::q4_embedding_lookup(
+        embeddings.into_dispatch(),
+        input_ids.into_dispatch(),
+    );
+    burn::Tensor::<2>::from_dispatch(out)
+}
+
+/// The Q4 counterpart of [`q8_ple_lookup`], for `QuantValue::Q4F` tables.
+pub fn q4_ple_lookup(
+    table: burn::Tensor<2>,
+    input_ids: burn::Tensor<2, burn::tensor::Int>,
+) -> burn::Tensor<2> {
+    let out = <Dispatch as CustomKernels>::q4_ple_lookup(
+        table.into_dispatch(),
+        input_ids.into_dispatch(),
+    );
+    burn::Tensor::<2>::from_dispatch(out)
+}
+
+/// The Q4 counterpart of [`q8_gemv`].
+pub fn q4_gemv(
+    hidden_states: burn::Tensor<3>,
+    weights: burn::Tensor<2>,
+) -> burn::Tensor<3> {
+    let out = <Dispatch as CustomKernels>::q4_gemv(
+        hidden_states.squeeze_dims::<1>(&[0, 1]).into_dispatch(),
+        weights.into_dispatch(),
+    );
+    burn::Tensor::<1>::from_dispatch(out).unsqueeze_dims::<3>(&[0, 1])
+}
+
+/// The Q4 counterpart of [`q8_gemv_partial_sum`]: same split-and-reduce shape as the q8 path —
+/// a 2-D dispatch over (out_dim, num_splits), then a reduction that adds the partials.
+pub fn q4_gemv_partial_sum(
+    hidden_states: burn::Tensor<3>,
+    weights: burn::Tensor<2>,
+) -> burn::Tensor<3> {
+    let out = <Dispatch as CustomKernels>::q4_gemv_partial_sum(
+        hidden_states.squeeze_dims::<1>(&[0, 1]).into_dispatch(),
+        weights.into_dispatch(),
+    );
+    burn::Tensor::<1>::from_dispatch(out).unsqueeze_dims::<3>(&[0, 1])
+}
+
+/// The Q4 counterpart of [`q8_lm_head`].
+/// The Q4 counterpart of `linear_fwd`'s prefill matmul, for a whole sequence of activations.
+///
+/// The weight is `[out_dim, in_dim]` — the checkpoint layout — so the contraction runs down the
+/// weight's columns while the output axis runs down its rows.
+pub fn q4_gemv_seq(
+    hidden_states: burn::Tensor<3>,
+    weights: burn::Tensor<2>,
+) -> burn::Tensor<3> {
+    // The weight is `[out_dim, in_dim]`, and the activation `[1, rows, in_dim]`.
+    let out_dim = weights.dims()[0];
+    let rows = hidden_states.dims()[1];
+    let out = <Dispatch as CustomKernels>::q4_gemv_seq(
+        hidden_states.into_dispatch(),
+        weights.into_dispatch(),
+    );
+    // The kernel emits one flat [rows * out_dim] matrix; the caller wants [1, rows, out_dim].
+    burn::Tensor::<1>::from_dispatch(out).reshape([1, rows, out_dim])
+}
+
+pub fn q4_lm_head(
+    hidden_states: burn::Tensor<3>,
+    embeddings: burn::Tensor<2>,
+) -> burn::Tensor<3> {
+    let out = <Dispatch as CustomKernels>::q4_lm_head(
         hidden_states.squeeze_dims::<1>(&[0, 1]).into_dispatch(),
         embeddings.into_dispatch(),
     );

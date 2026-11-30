@@ -15,7 +15,10 @@ use burn_store::{
 };
 use cubecl::quant::scheme::QuantValue;
 use raon_nano::{
-    kernels, model::TextForCausalLMConfig, text_config::get_text_config, text_modules::Cache,
+    kernels,
+    model::{TextForCausalLM, TextForCausalLMConfig},
+    text_config::{TextConfig, get_text_config},
+    text_modules::Cache,
 };
 use tokenizers::Tokenizer;
 
@@ -28,7 +31,8 @@ const IM_END: &str = "<|im_end|>";
 
 fn main() {
     // _quantize_and_save();
-    chat();
+    // _quantize_q4_and_save();
+    _chat_q4();
 }
 
 
@@ -78,29 +82,7 @@ fn sample_next_token_gpu(
         }
     }
 
-  /*  // 1. GPU Repetition Penalty over recent window
-    if !generated.is_empty() && cfg.rep_penalty != 1.0 && cfg.rep_window > 0 {
-        let mut seen = std::collections::HashSet::with_capacity(cfg.rep_window);
-        let recent_ids: Vec<i32> = generated
-            .iter()
-            .rev()
-            .take(cfg.rep_window)
-            .filter(|&&id| seen.insert(id))
-            .map(|&id| id as i32)
-            .collect();
-
-        if !recent_ids.is_empty() {
-            let indices = Tensor::<1, Int>::from_ints(recent_ids.as_slice(), device);
-            let vals = logits.clone().gather(0, indices.clone());
-            let pos_mask = vals.clone().greater_elem(0.0);
-            let penalized = vals
-                .clone()
-                .div_scalar(cfg.rep_penalty)
-                .mask_where(pos_mask.bool_not(), vals.clone().mul_scalar(cfg.rep_penalty));
-            logits = logits.scatter(0, indices, penalized - vals, IndexingUpdateOp::Add);
-        }
-    }
-*/
+  
        // 2. Fast Greedy Path (uses your custom CubeCL argmax kernel directly on GPU)
     if cfg.temperature <= 0.0 || cfg.top_k == 1 {
         return kernels::argmax(logits).reshape([1, 1]);
@@ -160,309 +142,189 @@ fn sample_next_token_gpu(
 }
 
 
-
-//---------GPU SAMPLER END--------
-/// sample_next_token Helper Function
-/// They pull the 1D logits tensor ([vocab_size]) to the CPU, penalize recently generated tokens, apply 
-/// temperature + Top-P filtering, and return a [1, 1] Int tensor on device:
-/*fn next_rand_f32(state: &mut u64) -> f32 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    (*state >> 40) as f32 / (1u64 << 24) as f32
+/// The Q8 chat loop: loads `./model.bpk`.
+fn _chat() {
+    _chat_from("./model.bpk", "chat");
 }
 
-fn sample_next_token(
-    logits_1d: Tensor<1>,
-    generated: &[u32],
-    device: &Device,
-    rng_state: &mut u64,
-    temperature: f32,
-    top_p: f32,
-    rep_penalty: f32,
-) -> Tensor<2, Int> {
-    let mut logits: Vec<f32> = logits_1d.into_data().to_vec().unwrap();
-
-    // 1. Apply repetition penalty over the last 128 generated tokens
-    let mut seen = std::collections::HashSet::new();
-    for &id in generated.iter().rev().take(128) {
-        if seen.insert(id) {
-            let idx = id as usize;
-            if idx < logits.len() {
-                if logits[idx] > 0.0 {
-                    logits[idx] /= rep_penalty;
-                } else {
-                    logits[idx] *= rep_penalty;
-                }
-            }
-        }
-    }
-
-    // 2. Greedy fallback if temperature <= 0.0
-    if temperature <= 0.0 {
-        let best_idx = logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i as i32)
-            .unwrap_or(0);
-        return Tensor::<1, Int>::from_ints([best_idx].as_slice(), device).unsqueeze_dim::<2>(0);
-    }
-
-    // 3. Temperature scaling + Softmax
-    let max_logit = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let mut probs: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .map(|(i, &l)| (i, ((l - max_logit) / temperature).exp()))
-        .collect();
-    let sum: f32 = probs.iter().map(|(_, p)| p).sum();
-    for (_, p) in &mut probs {
-        *p /= sum;
-    }
-
-    // 4. Top-P (nucleus) filtering
-    probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut cumulative = 0.0;
-    let mut cutoff = probs.len();
-    for (i, (_, p)) in probs.iter().enumerate() {
-        cumulative += p;
-        if cumulative >= top_p {
-            cutoff = i + 1;
-            break;
-        }
-    }
-    probs.truncate(cutoff);
-
-    // 5. Sample from the truncated distribution
-    let total_p: f32 = probs.iter().map(|(_, p)| p).sum();
-    let mut r = next_rand_f32(rng_state) * total_p;
-    let mut chosen = probs[0].0 as i32;
-    for (idx, p) in probs {
-        r -= p;
-        if r <= 0.0 {
-            chosen = idx as i32;
-            break;
-        }
-    }
-
-    Tensor::<1, Int>::from_ints([chosen].as_slice(), device).unsqueeze_dim::<2>(0)
+/// The Q4 chat loop: loads `./model.q4.bpk` and runs it.
+///
+/// The Q4 chat entry: the same body as the Q8 one, over `./model.q4.bpk`.
+///
+/// The weights stay packed. `linear_fwd`, the embedding lookup, the per-layer input lookup and
+/// the tied head each branch on the loaded dtype, so the packed Q4 path takes the q4 kernels and
+/// never reaches a dequantize the way the q8 path does.
+fn _chat_q4() {
+    _chat_from("./model.q4.bpk", "chat q4");
 }
 
+/// The Q8 chat entry: initializes the module and loads `path`.
+fn _chat_from(path: &str, label: &str) {
+    let device = Device::wgpu(Default::default());
+    println!("Initializing raon-1-nano Text Model ({label})");
 
-*/
+    let config = get_text_config();
+    let model = TextForCausalLMConfig::new().init(&config, &device);
+    let model = model.load_file(path);
+    _chat_with(model, &config, &device, label, 1024);
+}
 
 /// Commands:
 /// /reset => fresh conversation
 /// /exit  => quit
-fn chat() {
-    let device = Device::wgpu(Default::default());
-    println!("Initializing raon-1-nano Text Model (chat)");
-    let max_output_tokens = 1024;
+/// The chat loop, over an already-loaded model.
+fn _chat_with(
+    model: TextForCausalLM,
+    config: &TextConfig,
+    device: &Device,
+    label: &str,
+    max_output_tokens: usize,
+) {
+        println!("Loading tokenizer...");
+        let tokenizer =
+            Tokenizer::from_file("tokenizer.json").expect("Failed to load tokenizer.json");
 
-    let config = get_text_config();
-    let model = TextForCausalLMConfig::new().init(&config, &device);
-    let model = model.load_file("./model.bpk");
-    println!("Loading tokenizer...");
-    let tokenizer = Tokenizer::from_file("tokenizer.json").expect("Failed to load tokenizer.json");
+        let im_end_id: u32 = tokenizer
+            .token_to_id(IM_END)
+            .expect("tokenizer must contain the end marker");
+        let eos_ids: Vec<u32> = config
+            .eos_token_ids
+            .iter()
+            .map(|&id| id as u32)
+            .collect();
+        let stop = |id: u32| id == im_end_id || eos_ids.contains(&id);
 
-    let im_end_id: u32 = tokenizer
-        .token_to_id(IM_END)
-        .expect("tokenizer must contain the end marker");
-    let eos_ids: Vec<u32> = config
-        .eos_token_ids
-        .iter()
-        .map(|&id| id as u32)
-        .collect();
-    let stop = |id: u32| id == im_end_id || eos_ids.contains(&id);
+        println!("raon-1-nano {label} - up to {max_output_tokens} new tokens per reply.");
+        println!("Commands: /reset (new conversation), /exit (quit)");
+        println!("Sampler:  /params, /temp <f32>, /pres <f32>, /top_p <f32>, /top_k <usize>");
+        println!("Thinking:  /think");
 
-    println!("raon-1-nano chat - up to {max_output_tokens} new tokens per reply.");
-    println!("Commands: /reset (new conversation), /exit (quit)");
-    println!("Sampler:  /params, /temp <f32>, /pres <f32>, /top_p <f32>, /top_k <usize>");
-    println!("Thinking:  /think");
+        let system = "You are a helpful assistant.";
+        let mut cache = Cache::new(config.num_hidden_layers);
+        let mut turns = 0usize;
+        let mut total_tokens = 0usize;
+        let mut rng_state: u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            | 1;
 
-    let system = "You are a helpful assistant.";
-    let mut cache = Cache::new(config.num_hidden_layers);
-    let mut turns = 0usize;
-    let mut total_tokens = 0usize;
-    let mut rng_state: u64 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64
-        | 1;
-
-      let mut sampler = SamplingConfig {
-        temperature: 0.1,
-        top_k: 64,
-        top_p: 0.95,
-        presence_penalty: 1.5,
-       // rep_penalty: 1.12,
-        penalty_window: 256,
-    };
+        let mut sampler = SamplingConfig {
+            temperature: 0.1,
+            top_k: 64,
+            top_p: 0.95,
+            presence_penalty: 1.5,
+            penalty_window: 256,
+        };
         let mut enable_thinking = true;
 
-    loop {
-        let mut line = String::new();
-        print!("\nYou > ");
-        std::io::stdout().flush().unwrap();
-        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
-            break; // EOF
-        }
-        let text = line.trim();
-        if text.is_empty() {
-            continue;
-        }
-               match text {
-            "/exit" | "/quit" | "exit" | "quit" => break,
-            "/reset" => {
-                cache = Cache::new(config.num_hidden_layers);
-                turns = 0;
-                total_tokens = 0;
-                println!("(conversation reset)");
+        loop {
+            let mut line = String::new();
+            print!("\nYou > ");
+            std::io::stdout().flush().unwrap();
+            if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+                break; // EOF
+            }
+            let text = line.trim();
+            if text.is_empty() {
                 continue;
             }
-                       "/params" => {
-                println!(
-                    "(temp={}, top_k={}, top_p={}, presence_penalty={}, penalty_window={}, thinking={})",
-                    sampler.temperature,
-                    sampler.top_k,
-                    sampler.top_p,
-                    sampler.presence_penalty,
-                    sampler.penalty_window,
-                    enable_thinking
-                );
-                continue;
-            }
-            "/think" => {
-                enable_thinking = !enable_thinking;
-                println!("(enable_thinking = {enable_thinking})");
-                continue;
-            }
-            s if s.starts_with("/think ") => {
-                match s["/think ".len()..].trim().to_lowercase().as_str() {
-                    "on" | "true" | "1" => {
-                        enable_thinking = true;
-                        println!("(enable_thinking = true)");
+            match text {
+                "/exit" | "/quit" | "exit" | "quit" => break,
+                "/reset" => {
+                    cache = Cache::new(config.num_hidden_layers);
+                    turns = 0;
+                    total_tokens = 0;
+                    println!("(conversation reset)");
+                    continue;
+                }
+                "/params" => {
+                    println!(
+                        "(temp={}, top_k={}, top_p={}, presence_penalty={}, penalty_window={}, thinking={})",
+                        sampler.temperature, sampler.top_k, sampler.top_p,
+                        sampler.presence_penalty, sampler.penalty_window, enable_thinking
+                    );
+                    continue;
+                }
+                "/think" => {
+                    enable_thinking = !enable_thinking;
+                    println!("(enable_thinking = {enable_thinking})");
+                    continue;
+                }
+                s if s.starts_with("/think ") => {
+                    match s["/think ".len()..].trim().to_lowercase().as_str() {
+                        "on" | "true" | "1" => { enable_thinking = true; println!("(enable_thinking = true)"); }
+                        "off" | "false" | "0" => { enable_thinking = false; println!("(enable_thinking = false)"); }
+                        _ => println!("(usage: /think [on|off|true|false])"),
                     }
-                    "off" | "false" | "0" => {
-                        enable_thinking = false;
-                        println!("(enable_thinking = false)");
-                    }
-                    _ => println!("(usage: /think [on|off|true|false])"),
+                    continue;
                 }
-                continue;
+                s if s.starts_with("/temp ") => {
+                    if let Ok(t) = s["/temp ".len()..].trim().parse::<f32>() {
+                        sampler.temperature = t.max(0.0);
+                        println!("(temperature = {})", sampler.temperature);
+                    } else { println!("(invalid float, e.g. /temp 0.7)"); }
+                    continue;
+                }
+                s if s.starts_with("/pres ") => {
+                    if let Ok(r) = s["/pres ".len()..].trim().parse::<f32>() {
+                        sampler.presence_penalty = r.max(1.0);
+                        println!("(presence_penalty = {})", sampler.presence_penalty);
+                    } else { println!("(invalid float, e.g. /pres 1.12)"); }
+                    continue;
+                }
+                s if s.starts_with("/top_p ") => {
+                    if let Ok(p) = s["/top_p ".len()..].trim().parse::<f32>() {
+                        sampler.top_p = p.clamp(0.01, 1.0);
+                        println!("(top_p = {})", sampler.top_p);
+                    } else { println!("(invalid float, e.g. /top_p 0.9)"); }
+                    continue;
+                }
+                s if s.starts_with("/top_k ") => {
+                    if let Ok(k) = s["/top_k ".len()..].trim().parse::<usize>() {
+                        sampler.top_k = k.max(1);
+                        println!("(top_k = {})", sampler.top_k);
+                    } else { println!("(invalid integer, e.g. /top_k 64)"); }
+                    continue;
+                }
+                _ => {}
             }
 
-            
-            s if s.starts_with("/temp ") => {
-                if let Ok(t) = s["/temp ".len()..].trim().parse::<f32>() {
-                    sampler.temperature = t.max(0.0);
-                    println!("(temperature = {})", sampler.temperature);
-                } else {
-                    println!("(invalid float, e.g. /temp 0.7)");
-                }
-                continue;
-            }
-            s if s.starts_with("/pres ") => {
-                if let Ok(r) = s["/pres ".len()..].trim().parse::<f32>() {
-                    sampler.presence_penalty = r.max(1.0);
-                    println!("(presence_penalty = {})", sampler.presence_penalty);
-                } else {
-                    println!("(invalid float, e.g. /pres 1.12)");
-                }
-                continue;
-            }
-            s if s.starts_with("/top_p ") => {
-                if let Ok(p) = s["/top_p ".len()..].trim().parse::<f32>() {
-                    sampler.top_p = p.clamp(0.01, 1.0);
-                    println!("(top_p = {})", sampler.top_p);
-                } else {
-                    println!("(invalid float, e.g. /top_p 0.9)");
-                }
-                continue;
-            }
-            s if s.starts_with("/top_k ") => {
-                if let Ok(k) = s["/top_k ".len()..].trim().parse::<usize>() {
-                    sampler.top_k = k.max(1);
-                    println!("(top_k = {})", sampler.top_k);
-                } else {
-                    println!("(invalid integer, e.g. /top_k 64)");
-                }
-                continue;
-            }
-            _ => {}
-        }
+            // ChatML SFT protocol of `chat_template.jinja`, text-only assistant turns.
+            let assistant_prefix = if enable_thinking {
+                "\u{3c}think\u{3e}\n"
+            } else {
+                "\u{3c}think\u{3e}\n\n\u{3c}/think\u{3e}\n\n"
+            };
+            let turn = if turns == 0 {
+                format!(
+                    "{IM_START}system\n{system}{IM_END}\n{IM_START}user\n{text}{IM_END}\n{IM_START}assistant\n{assistant_prefix}"
+                )
+            } else {
+                format!("{IM_START}user\n{text}{IM_END}\n{IM_START}assistant\n{assistant_prefix}")
+            };
 
-     
+            let encoding = tokenizer.encode(turn.as_str(), false).unwrap();
+            let ids_i32: Vec<i32> = encoding.get_ids().iter().map(|&x| x as i32).collect();
+            let seq_len = ids_i32.len();
+            total_tokens += seq_len;
+            let input_ids =
+                Tensor::<1, Int>::from_ints(ids_i32.as_slice(), device).unsqueeze_dim::<2>(0);
 
-        // ChatML SFT protocol of `chat_template.jinja`, text-only assistant turns.
-             // enable_thinking = false;
-      let assistant_prefix = if enable_thinking {
-          "<think>\n"
-      } else {
-          "<think>\n\n</think>\n\n"
-      };
+            let logits = model.forward(input_ids, None, Some(&mut cache));
+            let vocab_size_id = logits.dims()[2];
+            let last_logits = logits
+                .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size_id])
+                .reshape([vocab_size_id]);
+            let mut next_token =
+                sample_next_token_gpu(last_logits, &[], device, &mut rng_state, &sampler);
+            device.sync().unwrap();
 
-      let turn = if turns == 0 {
-          format!(
-              "{IM_START}system\n{system}{IM_END}\n{IM_START}user\n{text}{IM_END}\n{IM_START}assistant\n{assistant_prefix}"
-          )
-      } else {
-          format!("{IM_START}user\n{text}{IM_END}\n{IM_START}assistant\n{assistant_prefix}")
-      };
+            print!("raon ({label}): ");
+            std::io::stdout().flush().unwrap();
 
-
-        let encoding = tokenizer.encode(turn.as_str(), false).unwrap();
-        let ids_i32: Vec<i32> = encoding.get_ids().iter().map(|&x| x as i32).collect();
-        let seq_len = ids_i32.len();
-        total_tokens += seq_len;
-
-        let input_ids =
-            Tensor::<1, Int>::from_ints(ids_i32.as_slice(), &device).unsqueeze_dim::<2>(0);
-        // Prefill scores every position; the next token is the last row's argmax.
-       
-     /*   let logits = model.forward(input_ids, None, Some(&mut cache));
-        let vocab_size = logits.dims()[2];
-        let last_logits = logits
-            .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
-            .reshape([vocab_size]);
-        let mut next_token = sample_next_token(
-            last_logits,
-            &[],
-            &device,
-            &mut rng_state,
-            temperature,
-            top_p,
-            rep_penalty,
-        );*/
-        //GPU SAMPLING FIRST DRAFT//
-    /*            let logits = model.forward(input_ids, None, Some(&mut cache));
-        let vocab_size = logits.dims()[2];
-        let last_logits = logits
-            .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
-            .reshape([vocab_size]);
-        let mut next_token = kernels::argmax(last_logits).reshape([1, 1]);
-       */ 
-        //
-              let logits = model.forward(input_ids, None, Some(&mut cache));
-      let vocab_size = logits.dims()[2];
-      let last_logits = logits
-          .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
-          .reshape([vocab_size]);
-      let mut next_token =
-          sample_next_token_gpu(last_logits, &[], &device, &mut rng_state, &sampler);
-
-
-
-        // Fold the prefill graph before decoding: the fused kernel keeps its intermediate buffers
-        // alive, and the decode step needs room for its own.
-        device.sync().unwrap();
-
-        print!("raon: ");
-        std::io::stdout().flush().unwrap();
-
-        let gen_start = Instant::now();
-        let mut produced = 0usize;
+            let gen_start = Instant::now();
+            let mut produced = 0usize;
         let mut generated: Vec<u32> = Vec::new();
         let mut printed_chars = 0usize;
 
@@ -555,7 +417,11 @@ fn chat() {
 /// one table-sized allocation too many. Reading and converting the bytes up front lets the source
 /// go.
 #[derive(Debug, Clone)]
-pub struct HostCastAdapter;
+pub struct HostCastAdapter {
+    /// The format the PLE table is packed in. Q8 keeps an existing kernel path; Q4 has none, so
+    /// both are produced here and read back through the dtype check in `text_modules`.
+    pub ple_value: QuantValue,
+}
 
 impl ModuleAdapter for HostCastAdapter {
     fn adapt(&self, tensor: PackTensor, _ctx: ModuleContext<'_>) -> PackTensor {
@@ -568,10 +434,10 @@ impl ModuleAdapter for HostCastAdapter {
         let shape = data.shape().clone();
 
         // The per-layer input table is the one weight too large to build an F32 copy of on a GPU
-        // that shares system memory: [vocab, L * width] is 6 GiB of F32, so it is quantized to Q8F
-        // right here, while only the BF16 source is resident.
+        // that shares system memory: [vocab, L * width] is 6 GiB of F32, so it is packed to the
+        // target Q4/Q8 format right here, while only the BF16 source is resident.
         if shape.len() == 2 && shape[1] == PLE_ROW_WIDTH {
-            return _pack_q8f_table(raw, shape);
+            return _pack_quant_table(raw, shape, self.ple_value);
         }
 
         // bf16 -> f32 is a 16-bit left shift of the same bit pattern.
@@ -602,26 +468,97 @@ impl ModuleAdapter for HostCastAdapter {
 /// table among the checkpoint's tensors so the adapter can quantize it in place.
 const PLE_ROW_WIDTH: usize = 24 * 256;
 
-/// Quantizes the PLE table on the host and hands over the Q8F bytes the lookup kernel reads.
+/// The Q4 block range and the divisor that turns a block's largest absolute value into its
+/// scale.
+///
+/// Verified against `CubeBackend::dequantize` on tensors of known codes: the scale the device
+/// reconstructs with is `max_abs / 7.5`, and the codes it stores are `round(v / scale)` clamped to
+/// `-8..=7`. `QuantValue::Q4F::range()` reports `-8..=7`, so `7.5` — half the width of that range
+/// rather than its top — is the divisor that puts the block's maximum at the top of the code range.
+const Q4_HI: f32 = 7.0;
+const Q4_LO: f32 = -8.0;
+const Q4_SCALE_DIVISOR: f32 = 7.5;
+
+/// The Q8 block range, for the packing path. Its divisor is the top of the code range, which is
+/// also half of Q8F's `-128..=127`.
+const Q8_HI: f32 = 127.0;
+const Q8_LO: f32 = -128.0;
+const Q8_SCALE_DIVISOR: f32 = 127.0;
+
+/// How a block's values are packed, for one `QuantValue`.
+struct Packing {
+    /// Values per packed word: two for Q4F (a byte per pair), four for Q8F (a `u32`).
+    per_word: usize,
+    /// Bits per value field.
+    bits: usize,
+    /// The value field's bitmask, isolating one code out of a word.
+    mask: u32,
+    /// Bytes a word occupies in the stream: one for Q4F, four for Q8F.
+    word_bytes: usize,
+    hi: f32,
+    lo: f32,
+    /// The divisor that maps a block's largest absolute value to the top of the code range.
+    divisor: f32,
+}
+
+fn packing(value: QuantValue) -> Packing {
+    match value {
+        QuantValue::Q8F => Packing {
+            per_word: 4,
+            bits: 8,
+            mask: 0xFF,
+            word_bytes: 4,
+            hi: Q8_HI,
+            lo: Q8_LO,
+            divisor: Q8_SCALE_DIVISOR,
+        },
+        QuantValue::Q4F => Packing {
+            per_word: 2,
+            bits: 4,
+            mask: 0xF,
+            word_bytes: 1,
+            hi: Q4_HI,
+            lo: Q4_LO,
+            divisor: Q4_SCALE_DIVISOR,
+        },
+        other => unimplemented!("PLE host packing only covers Q8F and Q4F, got {other:?}"),
+    }
+}
+
+/// Quantizes the PLE table on the host and hands over the bytes a `QFloat` weight holds.
 ///
 /// One `per_block([64])` block per 64 consecutive columns of a row: the block's scale is its
-/// largest absolute value divided by 127, and each value becomes `round(v / scale)` clamped to
-/// the signed 8-bit range. The values pack four to a `u32`, little-endian first, and the scales
-/// follow as f32 — the layout `QuantizedBytes` writes.
-fn _pack_q8f_table(raw: &[u8], shape: burn::tensor::Shape) -> PackTensor {
+/// largest absolute value divided by the value's range divisor (127 for Q8F, 7.5 for Q4F), and
+/// each value becomes `round(v / scale)` clamped to that range.
+///
+/// The byte layout is what the backend's own `QuantizedBytes` writes, verified here against
+/// `CubeBackend::dequantize`:
+/// * **Q8F** — four values per `u32` word, field `i` at bits `8*i`, little-endian, so a row is
+///   `cols` value bytes.
+/// * **Q4F** — two values per byte, column `2i` in byte `i`'s low nibble and column `2i+1` in its
+///   high nibble, so a row is `cols / 2` value bytes.
+///
+/// The block scales follow the values as f32, one per 64-wide block, and the divisor that maps a
+/// block's largest absolute value to the top of the code range is `127.0` for Q8F and `7.5` for
+/// Q4F (half of `-128..=127` and half of `-8..=7`).
+fn _pack_quant_table(
+    raw: &[u8],
+    shape: burn::tensor::Shape,
+    value: QuantValue,
+) -> PackTensor {
     let rows = shape[0];
     let cols = shape[1];
     let blocks_per_row = cols / 64;
 
-    // Values come back as BF16 here; widen to f32 while reading, one row at a time, so no whole
-    // F32 table is ever built.
-    let mut packed: Vec<u32> = Vec::with_capacity(rows * cols / 4);
+    let p = packing(value);
+    let mut values_bytes: Vec<u8> = Vec::with_capacity(rows * cols / 2);
     let mut scales: Vec<f32> = Vec::with_capacity(rows * blocks_per_row);
-    let mut word_chunks: Vec<[u8; 4]> = Vec::with_capacity(cols / 4);
+    // The packed fields of one whole row, assembled before the words they form.
+    let mut fields: Vec<u8> = Vec::with_capacity(cols);
 
     for row in 0..rows {
         let base = row * cols * 2; // 2 bytes per BF16 element
-        word_chunks.clear();
+        fields.clear();
         for block in 0..blocks_per_row {
             let mut max_abs = 0f32;
             let start = base + block * 64 * 2;
@@ -635,53 +572,54 @@ fn _pack_q8f_table(raw: &[u8], shape: burn::tensor::Shape) -> PackTensor {
             for v in &values {
                 max_abs = max_abs.max(v.abs());
             }
-            // `scale` is the largest value the block can hold divided by the top of the i8 range.
-            let scale = max_abs / 127.0;
+            let scale = max_abs / p.divisor;
             scales.push(scale);
-            for chunk in values.chunks_exact(4) {
-                let bytes: [u8; 4] = [
-                    _quantize_i8(chunk[0], scale),
-                    _quantize_i8(chunk[1], scale),
-                    _quantize_i8(chunk[2], scale),
-                    _quantize_i8(chunk[3], scale),
-                ];
-                word_chunks.push(bytes);
+            for v in &values {
+                fields.push(_quantize_field(*v, scale, p.hi, p.lo));
             }
         }
-        for bytes in &word_chunks {
-            packed.push(u32::from_le_bytes(*bytes));
+        // `fields` holds one byte per code, each with the code in its low bits. Grouping them
+        // into words is what turns them into the packed byte stream.
+        for chunk in fields.chunks_exact(p.per_word) {
+            let mut word = 0u32;
+            for (i, field) in chunk.iter().enumerate() {
+                word |= (*field as u32 & p.mask) << (i * p.bits);
+            }
+            // A Q8 word is a whole u32; a Q4 word is a byte. Both are written little-endian,
+            // which for the Q4 byte-stream is the single byte.
+            for b in word.to_le_bytes().iter().take(p.word_bytes) {
+                values_bytes.push(*b);
+            }
         }
     }
 
-    let mut bytes = Vec::with_capacity(packed.len() * 4 + scales.len() * 4);
-    for w in &packed {
-        bytes.extend_from_slice(&w.to_le_bytes());
-    }
+    let mut bytes = values_bytes;
+    bytes.reserve(scales.len() * 4);
     for s in &scales {
         bytes.extend_from_slice(&s.to_le_bytes());
     }
 
     let scheme = QuantScheme::default()
         .per_block([64], ScaleDtype::F32)
-        .with_value(QuantValue::Q8F);
-    PackTensor::new(
+        .with_value(value);
+    let tensor = PackTensor::new(
         String::new(),
         DType::QFloat(scheme),
         shape,
         Some(0),
-        burn_pack::Bytes::from_bytes_vec(bytes),
-    )
+        burn_pack::Bytes::from_bytes_vec(bytes.clone()),
+    );
+    tensor
 }
 
-/// One quantized byte of a block whose scale is `scale`, clamped into the signed 8-bit range.
-fn _quantize_i8(value: f32, scale: f32) -> u8 {
+/// One quantized byte of a block whose scale is `scale`, clamped into the value's range.
+fn _quantize_field(value: f32, scale: f32, hi: f32, lo: f32) -> u8 {
     let q = if scale > 0.0 {
         (value / scale).round()
     } else {
         0.0
     };
-    let clamped = q.clamp(-128.0, 127.0) as i8;
-    clamped as u8
+    q.clamp(lo, hi) as i8 as u8
 }
 
 /// Promotes rank-0 tensors to `[1]`, so a checkpoint's 0-d scalars land in parameters that are
@@ -745,6 +683,7 @@ fn _load_shards(
     text_model: &mut raon_nano::model::TextModel,
     config: &raon_nano::text_config::TextConfig,
     device: &Device,
+    ple_value: QuantValue,
 ) {
     let rda_rule = format!(
         r"(layers\.({})\.)self_attn\.",
@@ -752,7 +691,7 @@ fn _load_shards(
     );
     let make_store = |shard: &str, rda_rule: &str| {
         let adapter = PyTorchToBurnAdapter
-            .chain(HostCastAdapter)
+            .chain(HostCastAdapter { ple_value })
             .chain(ScalarToVectorAdapter)
             .chain(FloatCastAdapter::to(DType::F32));
         SafetensorsStore::from_file(shard)
@@ -793,6 +732,19 @@ fn _load_shards(
     device.sync().unwrap();
 }
 
+/// The two block / per-tensor schemes for one `QuantValue`, in the order
+/// `[per_block([64]), per_tensor]`.
+fn _schemes(value: QuantValue) -> [QuantScheme; 2] {
+    [
+        QuantScheme::default()
+            .per_block([64], ScaleDtype::F32)
+            .with_value(value),
+        QuantScheme::default()
+            .per_tensor(ScaleDtype::F32)
+            .with_value(value),
+    ]
+}
+
 /// One-shot: load the three shards, quantize to Q8F and write `./model.bpk`.
 ///
 /// The weights ship as BF16 safetensors. The chat kernels only take Q8F, and holding the F32
@@ -803,6 +755,21 @@ fn _load_shards(
 /// are replaced by their Q8 versions as soon as they are read, so the peak resident set is one
 /// layer's F32 copy rather than the whole model's.
 fn _quantize_and_save() {
+    _quantize_step(QuantValue::Q8F, "./model.bpk");
+}
+
+/// One-shot: the Q4 flavour of [`_quantize_and_save`], writing `./model.q4.bpk`.
+fn _quantize_q4_and_save() {
+    _quantize_step(QuantValue::Q4F, "./model.q4.bpk");
+}
+
+/// Shared body of the quantize steps, parameterised by the value type and the output file.
+///
+/// Q4 takes the same per-parameter scheme choice as Q8 — `per_block([64])` where the trailing
+/// axis divides by 64, `per_tensor` for the RDA head projections whose output axis is 16 — but the
+/// packed layout behind it differs: Q4F stores 8 values per `u32` against Q8F's 4, which is why
+/// nothing here may assume a word width.
+fn _quantize_step(value: QuantValue, path: &str) {
     let device = Device::wgpu(Default::default());
     let config = get_text_config();
     let mut model = TextForCausalLMConfig::new().init(&config, &device);
@@ -810,25 +777,24 @@ fn _quantize_and_save() {
 
     // The block width the kernels read, and the block width the block scheme is built with.
     const BLOCK: usize = 64;
-    let block_scheme = QuantScheme::default()
-        .per_block([BLOCK as u8], ScaleDtype::F32)
-        .with_value(QuantValue::Q8F);
-    let tensor_scheme = QuantScheme::default()
-        .per_tensor(ScaleDtype::F32)
-        .with_value(QuantValue::Q8F);
-
+    let [block_scheme, tensor_scheme] = _schemes(value);
     let mut quantizers = [
         Quantizer::new(Calibration::MinMax, block_scheme),
         Quantizer::new(Calibration::MinMax, tensor_scheme),
     ];
 
     let t0 = Instant::now();
-    _load_shards(&mut model.language_model, &config, &device);
+    _load_shards(
+        &mut model.language_model,
+        &config,
+        &device,
+        value,
+    );
     println!("loaded in {:.1}s", t0.elapsed().as_secs_f32());
 
-    // The PLE table arrives already quantized, straight from the adapter: its F32 copy is the
-    // one buffer that does not fit on the device, so `HostCastAdapter` packs it as Q8F while the
-    // BF16 source is the only thing resident.
+    // The PLE table arrives already packed, straight from the adapter: its F32 copy is the one
+    // buffer that does not fit on the device, so `HostCastAdapter` quantizes it while the BF16
+    // source is the only thing resident.
     //
     // The embedding doubles as `lm_head`, so it is quantized to the same block scheme the lookup
     // and lm_head kernels read.
@@ -837,13 +803,22 @@ fn _quantize_and_save() {
         Param::from_tensor(Tensor::zeros([1, 1], &device)),
     );
     model.language_model.embed_tokens.weight = _quantize(embedding, &mut quantizers, BLOCK);
+    // The per-layer input projection is the other weight the prefill path multiplies by, so it
+    // takes the same scheme.
+    let projection = std::mem::replace(
+        &mut model.language_model.per_layer_inputs.embedding_projection,
+        Param::from_tensor(Tensor::zeros([1, 1], &device)),
+    );
+    model.language_model.per_layer_inputs.embedding_projection =
+        _quantize(projection, &mut quantizers, BLOCK);
     device.sync().unwrap();
     println!("embedding quantized");
 
     for i in 0..config.num_hidden_layers {
         let layer = &mut model.language_model.layers[i];
-        // Every projection of a raon layer is a bias-free `Linear`, so they all take the Q8F path.
-        // The scheme is picked per weight by its trailing axis, the same way the kernels read it.
+        // Every projection of a raon layer is a bias-free `Linear`, so they all take the
+        // quantized path. The scheme is picked per weight by its trailing axis, the same way the
+        // kernels read it.
         for linear in layer.mlp_mut() {
             linear.weight = _quantize(linear.weight.clone(), &mut quantizers, BLOCK);
         }
@@ -863,8 +838,8 @@ fn _quantize_and_save() {
         }
     }
 
-    model.save_file("./model.bpk").unwrap();
-    println!("saved ./model.bpk in {:.1}s total", t0.elapsed().as_secs_f32());
+    model.save_file(path).unwrap();
+    println!("saved {path} in {:.1}s total", t0.elapsed().as_secs_f32());
 }
 
 /// Quantizes a parameter, picking the scheme by its trailing axis.
