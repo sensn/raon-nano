@@ -17,6 +17,7 @@ use cubecl::quant::scheme::QuantValue;
 use raon_nano::{
     kernels,
     model::{TextForCausalLM, TextForCausalLMConfig},
+    prof,
     text_config::{TextConfig, get_text_config},
     text_modules::Cache,
 };
@@ -32,7 +33,58 @@ const IM_END: &str = "<|im_end|>";
 fn main() {
     // _quantize_and_save();
     // _quantize_q4_and_save();
+    prof::init_from_env();
+    if std::env::var("RAON_PROFILE").is_ok() {
+        _profile_q4();
+        return;
+    }
     _chat_q4();
+}
+
+/// One decode step, timed against `device.sync()` so the GPU work is actually finished.
+fn _profile_q4() {
+    use std::time::Instant;
+    let device = Device::wgpu(Default::default());
+    let config = get_text_config();
+    let model = TextForCausalLMConfig::new().init(&config, &device);
+    let model = model.load_file("./model.q4.bpk");
+    device.sync().unwrap();
+
+    let mut cache = Cache::new(config.num_hidden_layers);
+    // Warm up: one full turn, so every kernel is compiled and every cache is allocated.
+    let warm = Tensor::<1, Int>::from_ints([100i32].as_slice(), &device).unsqueeze_dim::<2>(0);
+    let mut ids = Vec::new();
+    for t in 0..24usize {
+        ids.push(100 + t as i32);
+    }
+    let warm_turn =
+        Tensor::<1, Int>::from_ints(ids.as_slice(), &device).unsqueeze_dim::<2>(0);
+    let _ = model.forward(warm_turn, None, Some(&mut cache));
+    device.sync().unwrap();
+
+    // Decode: single tokens, the case that decides tok/s.
+    let mut next: Tensor<2, Int> = warm.reshape([1,1]);
+    let rounds = 40usize;
+    let t0 = Instant::now();
+    let mut acc = Vec::new();
+    for _ in 0..rounds {
+        let s = Instant::now();
+        let logits = model.forward(next.clone(), None, Some(&mut cache));
+        device.sync().unwrap();
+        acc.push(s.elapsed().as_secs_f64() * 1000.0);
+        // Pick the argmax so the loop continues through the model's own argmax path.
+        let dim = logits.dims()[2];
+        let flat = logits.reshape([dim]);
+        next = kernels::argmax(flat).reshape([1, 1]);
+    }
+    device.sync().unwrap();
+    let total = t0.elapsed().as_secs_f64() * 1000.0;
+    acc.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mean = acc.iter().sum::<f64>() / acc.len() as f64;
+    println!("forward: total {total:.1} ms for {rounds} steps");
+    println!("per-step: mean {mean:.2} ms, median {:.2} ms, min {:.2} ms, max {:.2} ms",
+        acc[acc.len()/2], acc[0], acc[acc.len()-1]);
+    println!("=> {:.2} tok/s", 1000.0 / mean);
 }
 
 
@@ -368,10 +420,7 @@ fn _chat_with(
                 rep_penalty,
             ); */
             
-                                     let t_fwd = std::time::Instant::now();
                                      let logits = model.forward(next_token.clone(), None, Some(&mut cache));
-          device.sync().unwrap();
-          let fwd_ms = t_fwd.elapsed().as_secs_f64() * 1000.0;
           let logits_1d = logits.squeeze_dims(&[0, 1]);
           next_token = sample_next_token_gpu(
               logits_1d,
@@ -381,13 +430,6 @@ fn _chat_with(
               &sampler,
           );
           device.sync().unwrap();
-          if std::env::var("Q4_PROFILE").is_ok() {
-              eprintln!(
-                  "[prof] tok {produced}: forward {fwd_ms:.2} ms  sampler {:.2} ms  ({:.1} tok/s)",
-                  (t_fwd.elapsed().as_secs_f64() * 1000.0) - fwd_ms,
-                  1000.0 / (t_fwd.elapsed().as_secs_f64() * 1000.0),
-              );
-          }
 
 
 

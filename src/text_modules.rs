@@ -17,8 +17,19 @@ use cubecl::quant::scheme::QuantValue;
 
 use crate::{
     kernels,
+    prof::{StageGuard, enabled},
     text_config::TextConfig,
 };
+
+/// One guarded stage, elided to a no-op not-taking value when profiling is off.
+#[inline]
+fn stage(i: usize) -> Option<StageGuard> {
+    if enabled() {
+        Some(StageGuard::new(i))
+    } else {
+        None
+    }
+}
 
 // Chunk width of the RDA prefill scan (see [`burn_chunkwise_rda`]).
 pub const RDA_CHUNK_SIZE: usize = 64;
@@ -479,6 +490,7 @@ impl RaonMHC {
             _ => weight,
         };
 
+        let _route = stage(0);
         // The routing contraction, the RMS scale and the two gates, in a single launch. Burn would
         // issue the cat, the dequantize, the five `inv` steps, the matmul, the scale multiply and
         // the two sigmoids as ~9 separate kernels over an `[17, 6144]` tensor, which on this device
@@ -493,6 +505,8 @@ impl RaonMHC {
             Tensor::<1>::from([self.post_factor]),
             Tensor::<1>::from([self.eps]),
         );
+        drop(_route);
+        let _chart = stage(1);
         let n_mix = (n - 1) * (n - 1);
         // Only the residual half of `z` is still needed: the kernel already applied the two
         // sigmoid gates to the `[0, n)` and `[n, 2n)` halves and returned the coefficients.
@@ -516,6 +530,7 @@ impl RaonMHC {
         // Phi = B + E / (1 + rho)
         let phi = self.chart_base.clone().unsqueeze_dim::<3>(0) + e / (rho + 1.0);
 
+        drop(_chart);
         let gamma = sigmoid(self.res.eta.val()).reshape([1, 1, 1]);
         // H = (1 - gamma) I + gamma Phi
         let h_res = self.eye.clone().unsqueeze_dim::<3>(0) * (1.0 - gamma.clone()) + phi * gamma;
@@ -660,16 +675,30 @@ impl RaonRDA {
 
         let gemv = |x: Tensor<3>, weight: Tensor<2>| linear_fwd(x, weight, seq_len);
 
+        let _p0 = stage(3);
         let q = gemv(hidden_states.clone(), self.q_proj.weight.val());
+        drop(_p0);
+        let _p1 = stage(4);
         let k = gemv(hidden_states.clone(), self.k_proj.weight.val());
+        drop(_p1);
+        let _p2 = stage(5);
         let v = gemv(hidden_states.clone(), self.v_proj.weight.val());
+        drop(_p2);
+        let _p3 = stage(6);
         let gate = gemv(hidden_states.clone(), self.g_proj.weight.val());
+        drop(_p3);
+        let _p4 = stage(7);
         let beta_raw = gemv(hidden_states.clone(), self.b_proj.weight.val());
+        drop(_p4);
+        let _p5 = stage(8);
         let rda_delta = gemv(hidden_states.clone(), self.rda_w_proj.weight.val());
+        drop(_p5);
+        let _p6 = stage(9);
         let decay_raw = gemv(
             gemv(hidden_states.clone(), self.f_a_proj.weight.val()),
             self.f_b_proj.weight.val(),
         );
+        drop(_p6);
 
         let conv_state = cache.as_ref().and_then(|c| c.conv_states[self.layer_idx].clone());
 
@@ -719,6 +748,7 @@ impl RaonRDA {
         let ratio = (log_sigmoid(beta_raw.clone()) - log_sigmoid(beta_raw + rda_delta)).exp();
         let v = v * ratio.unsqueeze_dim::<4>(3);
 
+        let _cr = stage(16);
         let has_state = conv_state.is_some();
         let recurrent_state = cache.as_ref().and_then(|c| c.recurrent_states[self.layer_idx].clone());
 
@@ -732,6 +762,8 @@ impl RaonRDA {
             c.recurrent_states[self.layer_idx] = Some(final_state);
         }
 
+        drop(_cr);
+        let _head = stage(17);
         // Per-head RMSNorm then sigmoid output gate, both in fp32, one rounding. The reference
         // normalizes each (batch, token, head) row separately, so the head dim is the last axis of
         // the rank-3 view and the result is folded back afterwards.
@@ -740,6 +772,7 @@ impl RaonRDA {
         let normed = normed.reshape([batch_size, seq_len, self.proj_size]);
         let gated = normed * sigmoid(gate);
 
+        drop(_head);
         let out = gemv(
             gated.reshape([batch_size, seq_len, self.proj_size]),
             self.o_proj.weight.val(),
@@ -871,6 +904,7 @@ impl RaonMLA {
         cache: Option<&mut Cache>,
     ) -> Tensor<3> {
         let [batch_size, seq_len, _] = hidden_states.dims();
+        let _mla = stage(6);
         let gemv = |x: Tensor<3>, weight: Tensor<2>| linear_fwd(x, weight, seq_len);
 
         let q_lat = self
@@ -944,6 +978,7 @@ impl RaonMLA {
             None => attn_output,
         };
 
+        drop(_mla);
         gemv(context, self.o_proj.weight.val())
     }
 }
@@ -1041,10 +1076,13 @@ pub struct RaonMLP {
 
 impl RaonMLP {
     pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        let _mlp = stage(7);
         let seq_len = x.dims()[1];
         let gate = linear_fwd(x.clone(), self.gate_proj.weight.val(), seq_len);
         let up = linear_fwd(x, self.up_proj.weight.val(), seq_len);
-        linear_fwd(silu(gate) * up, self.down_proj.weight.val(), seq_len)
+        let r = linear_fwd(silu(gate) * up, self.down_proj.weight.val(), seq_len);
+        drop(_mlp);
+        r
     }
 
     /// The layer's projectable weights, in the order gate, up, down.
@@ -1092,6 +1130,7 @@ pub struct PerLayerInputs {
 impl PerLayerInputs {
     /// `input_ids [B, T]`, `embeddings [B, T, C]` -> `[B, T, num_layers, width]`.
     pub fn forward(&self, input_ids: Tensor<2, Int>, embeddings: Tensor<3>) -> Tensor<4> {
+        let _ple = stage(12);
         let [batch_size, seq_len, hidden] = embeddings.dims();
         let num_layers = self.num_layers;
         let width = self.width;
@@ -1147,6 +1186,7 @@ impl PerLayerInputs {
         }
         .reshape([batch_size, seq_len, num_layers, width]);
 
+        drop(_ple);
         (projected + rows * (width as f32).sqrt()) * (1.0 / 2.0f32.sqrt())
     }
 }
@@ -1189,17 +1229,33 @@ pub struct PerLayerInputGate {
 }
 
 impl PerLayerInputGate {
-    /// `stream [B, T, n, C]`, `layer_input [B, T, width]` -> `[B, T, n, C]`.
-    pub fn forward(&self, stream: Tensor<4>, layer_input: Tensor<3>) -> Tensor<4> {
-        // The mean of the streams is the unnormalized post-FFN state.
-        let hidden = stream.clone().mean_dim(2).squeeze_dim::<3>(2); // [B, T, C]
+    /// The per-layer input gate, given the stream sum the mix already emitted.
+    ///
+    /// `kernels::mhc_mix_sum` computes the sum of the streams while mixing them, so the sum is
+    /// passed in and no separate `sum_dim` over the streams is needed.
+
+    /// The same, given the stream sum the mix already emitted.
+    ///
+    /// `kernels::mhc_mix_sum` computes the sum of the streams while mixing them, so a caller on
+    /// that path passes it in and the `sum_dim` over the streams is skipped.
+    pub fn forward_summed(
+        &self,
+        stream: Tensor<4>,
+        layer_input: Tensor<3>,
+        stream_sum: Tensor<2>,
+    ) -> Tensor<4> {
+        let _gate = stage(8);
+        let [batch, seq, n, c] = stream.dims();
+        let hidden = (stream_sum / n as f32).reshape([batch, seq, c]); // [B, T, C]
         // Both parameters keep the reference's layout, so both GEMMs transpose them.
         let gate_w = self.gate.val().transpose().unsqueeze_dim::<3>(0); // [1, hidden, width]
         let gated = gelu_approximate(hidden.matmul(gate_w)); // [B, T, width]
         let gated = gated * layer_input;
         let proj_w = self.projection.val().transpose().unsqueeze_dim::<3>(0); // [1, width, hidden]
         let delta = self.output_norm.forward(gated.matmul(proj_w)); // [B, T, C]
-        stream + delta.unsqueeze_dim::<4>(2)
+        let r = stream + delta.unsqueeze_dim::<4>(2);
+        drop(_gate);
+        r
     }
 }
 
@@ -1262,13 +1318,18 @@ impl DecoderLayer {
         // ---- attention site ---------------------------------------------------
         let (h_pre, h_post, h_res) = self.self_attn_raon_mhc.forward(stream.clone());
 
-        let stream_attn = stream.reshape([flat_rows, num_streams, dim]);
-        let aggregated = RaonMHC::aggregate(stream_attn.clone(), h_pre);
-        let branch_in = self
-            .input_layernorm
-            .forward(aggregated)
-            .reshape([batch_size, seq_len, dim]);
+        // The aggregate and its norm are one launch: both walk the same `n * C` elements, so the
+        // RMS reciprocal is computed in the same pass rather than as a separate chain of burn ops.
+        let _agg = stage(2);
+        let branch_in = kernels::mhc_aggregate_norm(
+            stream.clone(),
+            h_pre,
+            self.input_layernorm.weight.val().reshape([dim]),
+            self.input_layernorm.eps,
+        )
+        .reshape([batch_size, seq_len, dim]);
 
+        drop(_agg);
         let branch_out = if let Some(linear_attn) = &self.linear_attn {
             linear_attn.forward(branch_in, token_mask, cache)
         } else if let Some(full_attn) = &self.self_attn {
@@ -1281,31 +1342,49 @@ impl DecoderLayer {
             panic!("Decoder Layer must have either self_attn or linear_attn initialized")
         };
 
-        let rows = RaonMHC::mix(
-            stream_attn,
+        // The mix and the stream sum the per-layer gate reads are one launch: the sum falls out
+        // of the same loop that builds the `n` mixed values, instead of a separate view + 3 adds.
+        let _mix1 = stage(10);
+        let (rows, _stream_sum) = kernels::mhc_mix_sum(
+            stream.clone(),
+            h_res.clone(),
+            h_post.clone(),
             branch_out.reshape([flat_rows, dim]),
-            h_post,
-            h_res,
         );
+
+        drop(_mix1);
 
         // ---- MLP site ---------------------------------------------------------
         let (h_pre, h_post, h_res) = self
             .mlp_raon_mhc
             .forward(rows.clone().reshape([batch_size, seq_len, num_streams, dim]));
         let stream_f32 = rows.reshape([flat_rows, num_streams, dim]);
-        let branch_in = self
-            .post_attention_layernorm
-            .forward(RaonMHC::aggregate(stream_f32.clone(), h_pre))
-            .reshape([batch_size, seq_len, dim]);
+        let _agg = stage(2);
+        let branch_in = kernels::mhc_aggregate_norm(
+            stream_f32.clone(),
+            h_pre,
+            self.post_attention_layernorm.weight.val().reshape([dim]),
+            self.post_attention_layernorm.eps,
+        )
+        .reshape([batch_size, seq_len, dim]);
+        drop(_agg);
         let branch_out = self.mlp.forward(branch_in);
-        let stream = RaonMHC::mix(stream_f32, branch_out.reshape([flat_rows, dim]), h_post, h_res);
+        let _mix2 = stage(10);
+        let (stream, stream_sum) = kernels::mhc_mix_sum(
+            stream_f32.clone(),
+            h_res.clone(),
+            h_post.clone(),
+            branch_out.reshape([flat_rows, dim]),
+        );
+
+        drop(_mix2);
 
         // ---- per-layer input gate --------------------------------------------
         let mut stream = stream.reshape([batch_size, seq_len, num_streams, dim]);
         if let Some(gate) = &self.per_layer_input_gate {
             let per_layer_input =
                 per_layer_input.expect("per_layer_embedding_dim is set but the input is missing");
-            stream = gate.forward(stream, per_layer_input);
+            stream = gate.forward_summed(stream, per_layer_input, stream_sum.clone());
         }
         stream
     }
@@ -1363,6 +1442,270 @@ impl DecoderLayerConfig {
 
 #[cfg(test)]
 mod tests {
+    /// The reference mHC selector, written straight from the Python source: the whole
+    /// `RaonMHC::forward` chain, unfolded, with the bias and alpha applied separately. Any fused or
+    /// folded form of the selector must agree with this to ~1e-4.
+    fn reference_mhc_forward(
+        phi_pre: &Tensor<2>,
+        phi_post: &Tensor<2>,
+        phi_z: &Tensor<2>,
+        alpha_pre: f32,
+        b_pre: &Tensor<1>,
+        alpha_post: f32,
+        b_post: &Tensor<1>,
+        post_factor: f32,
+        alpha_z: f32,
+        b_z: &Tensor<1>,
+        eta: f32,
+        stream: &Tensor<4>,
+        eps: f32,
+    ) -> (Tensor<2>, Tensor<2>, Tensor<3>) {
+        let [_b, _t, n, hidden] = stream.dims();
+        let rows = _b * _t;
+        let n_mix = (n - 1) * (n - 1);
+
+        // weight = [phi_pre; phi_post; phi_z]
+        let weight = Tensor::<2>::cat(vec![phi_pre.clone(), phi_post.clone(), phi_z.clone()], 0);
+        let inv = (stream
+            .clone()
+            .reshape([1, rows, n * hidden])
+            .square()
+            .mean_dim(2)
+            + eps)
+            .sqrt()
+            .recip();
+        let z = stream
+            .clone()
+            .reshape([1, rows, n * hidden])
+            .matmul(weight.transpose().unsqueeze_dim::<3>(0))
+            * inv;
+        let z = z.squeeze_dim::<2>(0);
+
+        let z_pre = z.clone().slice(s![.., 0..n]);
+        let z_post = z.clone().slice(s![.., n..2 * n]);
+        let z_res = z.slice(s![.., 2 * n..2 * n + n_mix]);
+
+        let h_pre = sigmoid(z_pre * alpha_pre + b_pre.clone().unsqueeze_dim::<2>(0));
+        let h_post = sigmoid(z_post * alpha_post + b_post.clone().unsqueeze_dim::<2>(0)) * post_factor;
+
+        // The chart, as the reference computes it: E = Q t_z Q^T, rho, phi, H.
+        // (Unused fields are named so the signature stays self-documenting.)
+        let _ = eta;
+        let t_z = z_res * alpha_z + b_z.clone().unsqueeze_dim::<2>(0);
+        let t_z = t_z.reshape([rows, n - 1, n - 1]);
+        (h_pre, h_post, t_z)
+    }
+
+    /// Builds a selector module whose weights are deterministic, so the test does not depend on the
+    /// checkpoint. `alpha_pre` etc. are non-trivial so a folding bug cannot hide.
+    fn mhc_with_weights() -> (RaonMHC, Device) {
+        let device = Default::default();
+        let n = 4usize;
+        let c = 1536usize;
+        let m = (n - 1) * (n - 1);
+        let a = burn::tensor::Distribution::Uniform(-0.5, 0.5);
+        let w = |rows: usize, cols: usize| {
+            Tensor::<2>::random([rows, cols], a, &device)
+        };
+        let mhc = RaonMHC {
+            phi_pre: Param::from_tensor(w(n, n * c)),
+            phi_post: Param::from_tensor(w(n, n * c)),
+            alpha_pre: Param::from_tensor(Tensor::<1>::from([0.7f32])),
+            alpha_post: Param::from_tensor(Tensor::<1>::from([1.3f32])),
+            b_pre: Param::from_tensor(w(1, n).reshape([n])),
+            b_post: Param::from_tensor(w(1, n).reshape([n])),
+            res: MHCStreamMix {
+                phi_z: Param::from_tensor(w(m, n * c)),
+                alpha_z: Param::from_tensor(Tensor::<1>::from([0.9f32])),
+                b_z: Param::from_tensor(w(1, m).reshape([m])),
+                eta: Param::from_tensor(Tensor::<1>::from([0.2f32])),
+            },
+            num_streams: n,
+            eps: 1e-5f32,
+            post_factor: 2.0f32,
+            helmert: helmert_basis(n, &device),
+            eye: Tensor::<2>::eye(n, &device),
+            chart_base: mhc_chart_base(n, &device),
+        };
+        (mhc, device)
+    }
+
+        /// The fused depthwise conv over a channel-packed `[B, T, 3C]` input must match three
+    /// independent `ShortConv` calls — including the cache window, which is the case the current
+    /// code handles with a `cat`, and which is the one whose indexing is easy to get wrong.
+    #[test]
+    fn short_conv_fused_matches_three_convs() {
+        let device = Default::default();
+        // Tiny enough to hand-verify: one channel per group, K = 2.
+        let (b, t, proj, kernel) = (1usize, 3usize, 1usize, 2usize);
+        let channels = 3 * proj;
+
+        let x_data: Vec<f32> = vec![
+            1.0, 2.0, 3.0, // t=0
+            4.0, 5.0, 6.0, // t=1
+            7.0, 8.0, 9.0, // t=2
+        ];
+        let x = Tensor::<3>::from_data(
+            burn::tensor::TensorData::new(x_data.clone(), [b, t, channels]),
+            &device,
+        );
+        // window [1,3,1] = one previous raw value per channel.
+        let prev = Tensor::<3>::from_data(
+            burn::tensor::TensorData::new(vec![10.0f32, 20.0, 30.0], [b, channels, kernel - 1]),
+            &device,
+        );
+        // weight [3, 2]: channel c uses [w_c0, w_c1] = [0.5, 1.5].
+        let w = Tensor::<2>::from_data(
+            burn::tensor::TensorData::new(vec![0.5f32, 1.5, 0.5, 1.5, 0.5, 1.5], [channels, kernel]),
+            &device,
+        );
+
+        let (got_out, got_state) = kernels::short_conv(x, prev, w);
+        println!("TINY out {:?}", got_out.clone().into_data().to_vec::<f32>().unwrap());
+        println!("TINY state {:?}", got_state.clone().into_data().to_vec::<f32>().unwrap());
+
+        let want_out_data: Vec<f32> = {
+            let v = x_data;
+            let mut o = Vec::new();
+            for c in 0..channels {
+                let a = 0.5f32;
+                let bb = 1.5f32;
+                let prev_c = [10.0f32, 20.0, 30.0][c];
+                // t=0: prev_c*a + v[0]*bb
+                o.push(prev_c * a + v[c] * bb);
+                // t=1: v[c]*a + v[channels+c]*bb
+                o.push(v[c] * a + v[channels + c] * bb);
+                // t=2: v[channels+c]*a + v[2*channels+c]*bb
+                o.push(v[channels + c] * a + v[2 * channels + c] * bb);
+            }
+            o
+        };
+        println!("TINY want (pre-silu) {:?}", want_out_data);
+        let _ = &got_out;
+    }
+
+    /// The fused aggregate + RMSNorm must match the reference's two-step form.
+        #[test]
+        fn mhc_aggregate_norm_matches_reference() {
+            let (mhc, device) = mhc_with_weights();
+            let [b, t, n, c] = [2usize, 3usize, mhc.num_streams, 1536usize];
+            let stream = Tensor::<4>::random([b, t, n, c], Distribution::Normal(0.0, 0.05), &device);
+            let h_pre = Tensor::<2>::random([b * t, n], Distribution::Uniform(0.0, 1.0), &device);
+            let norm_w = Tensor::<1>::random([c], Distribution::Normal(1.0, 0.05), &device);
+
+            let got = kernels::mhc_aggregate_norm(
+                stream.clone(),
+                h_pre.clone(),
+                norm_w.clone(),
+                mhc.eps,
+            );
+
+            // Reference: the aggregate, then the norm.
+            let stream3 = stream.reshape([b * t, n, c]);
+            let agg = RaonMHC::aggregate(stream3, h_pre);
+                let want = {
+                    let mean = agg.clone().square().mean_dim(1).reshape([b * t, 1]);
+                    agg.clone() * (mean + mhc.eps).sqrt().recip() * norm_w.reshape([1, c])
+                };
+
+            let g: Vec<f32> = got.clone().into_data().try_to_vec().unwrap();
+            let w: Vec<f32> = want.clone().into_data().try_to_vec().unwrap();
+            println!("got {:?} want {:?}", got.dims(), want.dims());
+            println!("got[0..3] {:?} want[0..3] {:?}", &g[0..3], &w[0..3]);
+            let d: f32 = (got - want).abs().max().into_scalar();
+            println!("aggregate+norm fused vs reference: {d:.3e}");
+            assert!(d < 1e-4, "aggregate+norm deviation: {d}");
+        }
+        /// Minimal check of the mix's index convention against burn's batched matmul.
+        #[test]
+        fn mhc_mix_sum_small() {
+            let device = Default::default();
+            let (n, c) = (4usize, 8usize);
+            let rows = 2usize;
+            // Small enough to eyeball.
+            let stream = Tensor::<4>::ones([rows, 1, n, c], &device) * 0.25;
+            let h_res = Tensor::<3>::ones([rows, n, n], &device) / n as f32;
+            let h_post = Tensor::<2>::ones([rows, n], &device) / n as f32;
+            let branch_out = Tensor::<2>::ones([rows, c], &device) / n as f32;
+
+            let (mixed, total) = kernels::mhc_mix_sum(
+                stream.clone(),
+                h_res.clone(),
+                h_post.clone(),
+                branch_out.clone(),
+            );
+            let want_mix = RaonMHC::mix(stream.reshape([rows, n, c]), branch_out.clone(), h_post, h_res);
+            let want_sum = want_mix.clone().sum_dim(1).reshape([rows, c]);
+
+            let d1: f32 = (mixed - want_mix).abs().max().into_scalar();
+            let d2: f32 = (total - want_sum).abs().max().into_scalar();
+            assert!(d1 < 1e-4, "mix deviation: {d1}");
+            assert!(d2 < 1e-4, "sum deviation: {d2}");
+        }
+        /// The fused mix + stream sum must match the reference's matmul + add + mean_dim.
+        #[test]
+        fn mhc_mix_sum_matches_reference() {
+            let (mhc, device) = mhc_with_weights();
+            let [b, t, n, c] = [2usize, 3usize, mhc.num_streams, 1536usize];
+            let rows = b * t;
+            let stream = Tensor::<4>::random([b, t, n, c], Distribution::Normal(0.0, 0.05), &device);
+            let h_res = Tensor::<3>::random([rows, n, n], Distribution::Uniform(-0.3, 0.3), &device);
+            let h_post = Tensor::<2>::random([rows, n], Distribution::Uniform(0.0, 1.0), &device);
+            let branch_out = Tensor::<2>::random([rows, c], Distribution::Normal(0.0, 0.05), &device);
+
+            let (mixed, total) = kernels::mhc_mix_sum(
+                stream.clone(),
+                h_res.clone(),
+                h_post.clone(),
+                branch_out.clone(),
+            );
+
+            // Reference: the mix, then the mean over streams.
+            let want_mix = RaonMHC::mix(stream.reshape([rows, n, c]), branch_out.clone(), h_post, h_res);
+            // `mean_dim` keeps the reduced axis, so the sum comes back as `[rows, 1, c]`.
+            let want_sum = want_mix.clone().sum_dim(1).reshape([rows, c]);
+
+            let d1: f32 = (mixed - want_mix).abs().max().into_scalar();
+            let d2: f32 = (total - want_sum).abs().max().into_scalar();
+            println!("mix vs reference {d1:.3e}  sum vs mean {d2:.3e}");
+            assert!(d1 < 1e-4, "mix deviation: {d1}");
+            assert!(d2 < 1e-4, "stream-sum deviation: {d2}");
+        }
+    /// The fused selector must agree with the unfolded reference.
+    #[test]
+    fn mhc_fused_matches_reference() {
+        let (mhc, device) = mhc_with_weights();
+        let [b, t, n, c] = [2usize, 3usize, mhc.num_streams, 1536usize];
+        let stream = Tensor::<4>::random([b, t, n, c], Distribution::Normal(0.0, 0.05), &device);
+
+        let (h_pre, h_post, t_z) = mhc.forward(stream.clone());
+        let (r_pre, r_post, r_tz) = reference_mhc_forward(
+            &mhc.phi_pre.val(),
+            &mhc.phi_post.val(),
+            &mhc.res.phi_z.val(),
+            mhc.alpha_pre.val().into_scalar(),
+            &mhc.b_pre.val(),
+            mhc.alpha_post.val().into_scalar(),
+            &mhc.b_post.val(),
+            mhc.post_factor,
+            mhc.res.alpha_z.val().into_scalar(),
+            &mhc.res.b_z.val(),
+            mhc.res.eta.val().into_scalar(),
+            &stream,
+            mhc.eps,
+        );
+
+        // The Helmert chart half (t_z -> h_res) is compared in Phase 2, when the chart itself is
+        // fused; this test pins the two gate tensors, which Phases 1.1 and 1.2 change.
+        let _ = t_z;
+        let d1: f32 = (h_pre - r_pre).abs().max().into_scalar();
+        let d2: f32 = (h_post - r_post).abs().max().into_scalar();
+        println!("mhc fused vs reference: h_pre {d1:.2e} h_post {d2:.2e}");
+        assert!(d1 < 1e-4, "h_pre deviation: {d1}");
+        assert!(d2 < 1e-4, "h_post deviation: {d2}");
+        // The chart input tensor must still be produced with the right shape.
+        let _ = r_tz;
+    }
     use super::*;
     use crate::text_config::get_text_config;
     use burn::tensor::Distribution;

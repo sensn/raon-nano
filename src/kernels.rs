@@ -614,6 +614,105 @@ fn mhc_route_kernel(
     out_z[pos] = z;
 }
 
+/// `RaonMHC::mix`, with the stream sum it is followed by written out at the same time.
+///
+/// Replaces the `h_res @ stream` matmul, the `h_post * branch_out` add and the separate
+/// `mean_dim(2)` over the streams — which in burn is a view plus three adds over the whole
+/// `[N, n, C]` tensor, for every layer, twice per token.
+///
+/// One thread per `(row, col)`: it builds that position's `n` mixed values in registers, so the
+/// sum over streams falls out of the same loop. That is the same shape as the llama.cpp fork's
+/// `dsv4_hc_post` shader with its `WRITE_SUM` variant, which writes exactly this sum.
+///
+/// `h_res` is `[N, n, n]`, `stream` is flat `[N * n * C]`, `h_post` and `branch_out` are `[N, n]`
+/// and `[N, C]`, and both `out` and `out_sum` are written as `[N, C]` per stream / summed.
+#[cube(launch)]
+fn mhc_mix_sum_kernel(
+    stream: &Tensor<f32>,      // [N * n * C]
+    h_res: &Tensor<f32>,       // [N * n * n]
+    h_post: &Tensor<f32>,      // [N, n]
+    branch_out: &Tensor<f32>,  // [N, C]
+    out: &mut Tensor<f32>,     // [N * n * C]
+    out_sum: &mut Tensor<f32>, // [N, C]
+    #[comptime] n: usize,
+    #[comptime] hidden: usize,
+) {
+    let pos = ABSOLUTE_POS;
+    let rows = out_sum.len() / hidden;
+    if pos >= rows * hidden {
+        terminate!()
+    }
+    let row = pos / hidden;
+    let col = pos % hidden;
+    let base = row * n * hidden;
+
+    // One pass over the source streams: each of the `n` outputs is a dot with that stream's
+    // column, so both the outputs and their sum come out of the same reads.
+    let mut total = 0.0f32;
+    for dst in 0..n {
+        let mut v = 0.0f32;
+        for src in 0..n {
+            v += h_res[row * n * n + dst * n + src] * stream[base + src * hidden + col];
+        }
+        v += h_post[row * n + dst] * branch_out[row * hidden + col];
+        out[base + dst * hidden + col] = v;
+        total += v;
+    }
+    out_sum[pos] = total;
+}
+
+/// The branch input of one mHC site: the aggregate of the streams and its RMSNorm, in one launch.
+///
+/// Replaces `RaonMHC::aggregate` (view + mul + 4-row sum) followed by `RMSNorm::forward`
+/// (square, mean, add, sqrt, recip, mul, reshape, mul) — about a dozen burn kernels over a
+/// `[N, C]` tensor, at two sites per layer per token.
+///
+/// The aggregate is `sum_h h_pre[r, h] * stream[r, h, :]`, and the norm applies
+/// `acc * rsqrt(mean(acc^2) + eps) * weight`. The RMS mean runs over the **hidden** axis, which no
+/// single `(row, col)` thread can know on its own, so one thread owns a whole row: it builds that
+/// row's `C` accumulated values in registers, takes the mean of their squares, then writes the
+/// normed row. That is the same one-pass-over-x trick the CUDA `rms_norm_mat_vec_part` fusion uses.
+///
+/// `h_pre` is `[N, n]`, `stream` is flat `[N * n * C]`, and both `out` and `weight` are `[C]`.
+#[cube(launch)]
+fn mhc_aggregate_norm_kernel(
+    stream: &Tensor<f32>,     // [N * n * C]
+    h_pre: &Tensor<f32>,      // [N, n]
+    weight: &Tensor<f32>,     // [C]
+    eps: &Tensor<f32>,        // [1]
+    out: &mut Tensor<f32>,    // [N, C]
+    #[comptime] n: usize,
+    #[comptime] hidden: usize,
+) {
+    let rows = out.len() / hidden;
+    let row = usize::cast_from(CUBE_POS_X);
+    if row >= rows {
+        terminate!()
+    }
+    let base = row * n * hidden;
+
+    // One thread per row, two passes over that row's `C` elements. The first builds the
+    // aggregate and the sum of its squares; the second applies the scale and the norm weight.
+    // `n` is 4, so each pass is `4 * C` reads of contiguous memory, and both streams are
+    // contiguous enough that the reads coalesce within the plane.
+    let mut sum_sq = 0.0f32;
+    for col in 0..hidden {
+        let mut v = 0.0f32;
+        for h in 0..n {
+            v += h_pre[row * n + h] * stream[base + h * hidden + col];
+        }
+        sum_sq += v * v;
+    }
+    let scale = 1.0f32 / (sum_sq / hidden as f32 + eps[0]).sqrt();
+    for col in 0..hidden {
+        let mut v = 0.0f32;
+        for h in 0..n {
+            v += h_pre[row * n + h] * stream[base + h * hidden + col];
+        }
+        out[row * hidden + col] = v * scale * weight[col];
+    }
+}
+
 // Will launch vocab_size / num_scans units
 // e.g. vocab_size = 248320
 // num_scans = 8
@@ -793,6 +892,60 @@ pub trait CustomKernels: Backend {
         a_log: FloatTensor<Self>,
         dt_bias: FloatTensor<Self>,
     ) -> FloatTensor<Self>;
+
+    /// The fused depthwise causal short conv. See [`short_conv_kernel`].
+    ///
+    /// One spec per output, in declaration order: the `silu(conv(x))` output and the new raw
+    /// window. `weight` is `[channels, K]`, so its first axis is the channel count and the second
+    /// gives the window length; the sequence length comes from the activation's own element count.
+    #[fusion(meta=|x: &TensorSpec, _window: &TensorSpec, weight: &TensorSpec| {
+        let [channels, kernel_size] = weight.shape.dims::<2>();
+        let seq_len = x.shape.num_elements() / channels;
+        (
+            TensorSpec::new(Shape::from([seq_len * channels]), DType::F32),
+            TensorSpec::new(Shape::from([channels * (kernel_size - 1)]), DType::F32),
+        )
+    })]
+    fn short_conv(
+        x: FloatTensor<Self>,
+        window: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    #[fusion(meta=|_stream: &TensorSpec, _h_pre: &TensorSpec, weight: &TensorSpec, _eps: &TensorSpec| {
+        // `h_pre` is `[N, n]`, so its row count is N and the norm weight's length is C. The
+        // output is the normed aggregate, `[N, C]`.
+        let rows = _h_pre.shape.dims::<2>()[0];
+        let [hidden] = weight.shape.dims::<1>();
+        TensorSpec::new(Shape::from([rows, hidden]), DType::F32)
+    })]
+    fn mhc_aggregate_norm(
+        stream: FloatTensor<Self>,
+        h_pre: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        eps: FloatTensor<Self>,
+    ) -> FloatTensor<Self>;
+
+
+    #[fusion(meta=|stream: &TensorSpec, h_res: &TensorSpec, _h_post: &TensorSpec, branch_out: &TensorSpec| {
+        // `stream` is flat `[N * n * C]`, `h_res` is `[N, n, n]` and `branch_out` is `[N, C]`.
+        // One spec per output, in declaration order: the mixed `[N * n * C]` tensor and its
+        // `[N, C]` stream sum. `h_res`'s last axis is the stream count, `branch_out`'s the width.
+        let [rows, n] = h_res.shape.dims::<2>();
+        let _ = rows;
+        let [_rows_b, hidden] = branch_out.shape.dims::<2>();
+        let _ = n;
+        (
+            TensorSpec::new(Shape::from([stream.shape.num_elements()]), DType::F32),
+            TensorSpec::new(Shape::from([branch_out.shape.num_elements() / hidden, hidden]), DType::F32),
+        )
+    })]
+    fn mhc_mix_sum(
+        stream: FloatTensor<Self>,
+        h_res: FloatTensor<Self>,
+        h_post: FloatTensor<Self>,
+        branch_out: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
 
     #[fusion(meta=|stream: &TensorSpec, weight: &TensorSpec, _alpha_pre: &TensorSpec, _alpha_post: &TensorSpec, _b_pre: &TensorSpec, _b_post: &TensorSpec, _post_factor: &TensorSpec, _eps: &TensorSpec| {
         // One spec per output, in declaration order: `h_pre [rows, n]`, `h_post [rows, n]` and
@@ -1288,6 +1441,149 @@ impl CustomKernels for CubeBackend {
         (h_pre, h_post, z)
     }
 
+    fn mhc_aggregate_norm(
+        stream: FloatTensor<Self>,
+        h_pre: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        eps: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let client = stream.client.clone();
+        let device = stream.device.clone();
+
+        // `stream` is flat `[N * n * C]`, `h_pre` is `[N, n]` and the norm weight is `[C]`.
+        // `h_pre`'s column count is the only place the stream count is named, and the norm weight's
+        // length is C; `N` then falls out of the flattened stream's size.
+        let [rows, num_streams] = h_pre.shape().dims::<2>();
+        let [hidden] = weight.shape().dims::<1>();
+        let output = Self::float_empty(
+            Shape::from([rows, hidden]),
+            &device,
+            FloatDType::F32,
+        );
+
+        // One thread per row: the kernel owns a whole `[C]` row, because the norm's mean runs
+        // over `C` and a single `(row, col)` thread cannot see it.
+        let cube_dim = CubeDim::new_3d(1, 1, 1);
+        let cube_count = CubeCount::Static(rows as u32, 1, 1);
+
+        mhc_aggregate_norm_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            stream.into_tensor_arg(),
+            h_pre.into_tensor_arg(),
+            weight.into_tensor_arg(),
+            eps.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            num_streams,
+            hidden,
+        );
+
+        output
+    }
+
+    fn short_conv(
+        x: FloatTensor<Self>,
+        window: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let client = x.client.clone();
+        let device = x.device.clone();
+
+        // `weight` is `[channels, K]`; the activation's element count over that channel axis is
+        // the sequence length. The new window is `[channels, K-1]` whatever the step count.
+        let [channels, kernel_size] = weight.shape().dims::<2>();
+        let seq_len = x.shape().num_elements() / channels;
+
+        // Both outputs are declared 1-D in the fusion metadata and read flat by the kernel,
+        // so they are allocated 1-D too: a 2-D allocation against a 1-D spec leaves the kernel
+        // writing a view whose second row the reshape then drops.
+        let out = Self::float_empty(
+            Shape::from([seq_len * channels]),
+            &device,
+            FloatDType::F32,
+        );
+        let new_window = Self::float_empty(
+            Shape::from([channels * (kernel_size - 1)]),
+            &device,
+            FloatDType::F32,
+        );
+
+        // One thread per output position: `T * channels` of them, which for decode is 6144
+        // (24 cubes of 256) and for a prefill chunk is the whole `[T, channels]` matrix.
+        let num_units = seq_len * channels;
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static((num_units as u32).div_ceil(cube_dim.x), 1, 1);
+
+        short_conv_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            x.into_tensor_arg(),
+            window.into_tensor_arg(),
+            weight.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            new_window.clone().into_tensor_arg(),
+            channels,
+            kernel_size,
+        );
+
+        (out, new_window)
+    }
+
+    /// `RaonMHC::mix` plus the stream sum the graph reads right after, as one launch.
+    fn mhc_mix_sum(
+        stream: FloatTensor<Self>,
+        h_res: FloatTensor<Self>,
+        h_post: FloatTensor<Self>,
+        branch_out: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let client = stream.client.clone();
+        let device = stream.device.clone();
+
+        // `stream` is flat `[N * n * C]`; `h_res` is `[N, n, n]` and `branch_out` `[N, C]`.
+        // `h_res`'s axis length is the stream count, `branch_out`'s is the width.
+        let [rows, n, _n2] = h_res.shape().dims::<3>();
+        let _ = rows;
+        let [_br, hidden] = branch_out.shape().dims::<2>();
+        let total_rows = h_res.shape().num_elements() / (n * n);
+
+        let out = Self::float_empty(
+            Shape::from([total_rows * n * hidden]),
+            &device,
+            FloatDType::F32,
+        );
+        let out_sum = Self::float_empty(
+            Shape::from([total_rows, hidden]),
+            &device,
+            FloatDType::F32,
+        );
+
+        // One thread per `(row, col)`: it owns a position's `n` outputs and their sum.
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static(
+            ((total_rows * hidden) as u32).div_ceil(cube_dim.x),
+            1,
+            1,
+        );
+
+        mhc_mix_sum_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            stream.into_tensor_arg(),
+            h_res.into_tensor_arg(),
+            h_post.into_tensor_arg(),
+            branch_out.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            out_sum.clone().into_tensor_arg(),
+            n,
+            hidden,
+        );
+
+        (out, out_sum)
+    }
+
     fn q8_lm_head(
         hidden_states: FloatTensor<Self>,
         embeddings: QuantizedTensor<Self>,
@@ -1590,6 +1886,64 @@ pub fn argmax(logits: burn::Tensor<1>) -> burn::Tensor<1, burn::tensor::Int> {
 /// `[(2n + (n-1)^2), n * C]`, and returns the same three tensors the reference's pre-chart stage
 /// produces: `h_pre` and `h_post` as `[N, n]` and the raw routing coefficients `z` as
 /// `[N, 2n + (n-1)^2]` for the Helmert chart that follows.
+/// `RaonMHC::aggregate` followed by `RMSNorm`, as one launch.
+///
+/// Takes the streams as `[B, T, n, C]`, the `h_pre` the route kernel produced as `[N, n]`, and
+/// the norm's weight as `[C]`; returns the branch input `[N, C]`.
+pub fn mhc_aggregate_norm<const D: usize>(
+    stream: burn::Tensor<D>,
+    h_pre: burn::Tensor<2>,
+    weight: burn::Tensor<1>,
+    eps: f32,
+) -> burn::Tensor<2> {
+    // Rank 3 is `[N, n, C]` and rank 4 is `[B, T, n, C]`; either way the last two axes are the
+    // stream count and the width, and the leading axes are flattened into the row count.
+    let dims = stream.dims();
+    let num_streams = dims[D - 2];
+    let hidden = dims[D - 1];
+    let flat = dims[0..D - 2].iter().product::<usize>();
+
+    // The kernel reads the streams through one flat `rows * n * C` axis; the stream count and
+    // the width come from the two tensors that know them.
+    let out = <Dispatch as CustomKernels>::mhc_aggregate_norm(
+        stream.reshape([flat * num_streams * hidden]).into_dispatch(),
+        h_pre.into_dispatch(),
+        weight.into_dispatch(),
+        burn::Tensor::<1>::from([eps]).into_dispatch(),
+    );
+    burn::Tensor::<2>::from_dispatch(out).reshape([flat, hidden])
+}
+
+/// `RaonMHC::mix` plus the stream sum, as one launch.
+///
+/// Takes the streams as `[B, T, n, C]`, `h_res`/`h_post` as the mix operands, and the branch output
+/// as `[N, C]`; returns the mixed streams `[N, n, C]` and their sum `[N, C]`.
+pub fn mhc_mix_sum<const D: usize>(
+    stream: burn::Tensor<D>,
+    h_res: burn::Tensor<3>,
+    h_post: burn::Tensor<2>,
+    branch_out: burn::Tensor<2>,
+) -> (burn::Tensor<3>, burn::Tensor<2>) {
+    // Rank 3 is `[N, n, C]` and rank 4 is `[B, T, n, C]`; either way the last two axes are the
+    // stream count and the width, and the leading axes are flattened into the row count.
+    let dims = stream.dims();
+    let num_streams = dims[D - 2];
+    let hidden = dims[D - 1];
+    let rows = dims[0..D - 2].iter().product::<usize>();
+
+    // The kernel reads the streams through one flat `[rows * n * C]` axis.
+    let (out, out_sum) = <Dispatch as CustomKernels>::mhc_mix_sum(
+        stream.reshape([rows * num_streams * hidden]).into_dispatch(),
+        h_res.into_dispatch(),
+        h_post.into_dispatch(),
+        branch_out.into_dispatch(),
+    );
+    (
+        burn::Tensor::<1>::from_dispatch(out).reshape([rows, num_streams, hidden]),
+        burn::Tensor::<1>::from_dispatch(out_sum).reshape([rows, hidden]),
+    )
+}
+
 pub fn mhc_route(
     stream: burn::Tensor<4>,
     weight: burn::Tensor<2>,
@@ -1620,5 +1974,130 @@ pub fn mhc_route(
         burn::Tensor::<2>::from_dispatch(h_pre).reshape([rows, num_streams]),
         burn::Tensor::<2>::from_dispatch(h_post).reshape([rows, num_streams]),
         burn::Tensor::<2>::from_dispatch(z).reshape([rows, n_out]),
+    )
+}
+
+/// One fused depthwise causal short convolution with `silu`, over a **channel-packed** input.
+///
+/// Replaces `Raon1NanoShortConv` × 3. The RDA layer runs three identical depthwise convs (q, k, v,
+/// all `[proj_size, kernel]` against one shared state), and burn's `conv1d` issues a `swap_dims`, a
+/// `pad`/`cat` against the cache window, a `slice` for the new window, the conv itself and a
+/// `silu` for each of the three — about eighteen device ops per RDA layer per token, over a
+/// `[B, C, T]` tensor where `T` is 1. Profiling put 24% of the decode pass in exactly those
+/// eighteen launches, which is why this exists.
+///
+/// The kernel takes the three channel groups as one axis, so `channels = 3 * proj_size`:
+/// * `x` is `[B, T, 3*proj_size]`, the q|k|v projection output of the fused `wqkv`-style GEMV;
+/// * `window` is the previous raw (pre-conv) window `[B, channels, K-1]`, or all zeros when the
+///   cache is cold;
+/// * `weight` is `[channels, K]` in the checkpoint's own layout — one row per channel, one column
+///   per tap — so the caller needs no `unsqueeze`, no grouping and no `ConvOptions`;
+/// * `out` is `[B, T, channels]` and `new_window` is `[B, channels, K-1]`, both written by the same
+///   pass, so the window write falls out of the work rather than being a separate copy.
+///
+/// Each thread owns one channel. The dot product is over `K = 4` taps, so every thread reads at
+/// most `K` values from the window and writes exactly one value; the `silu` is `x * sigmoid(x)`,
+/// in registers, on that same value.
+///
+/// Layout convention, matching the reference `ShortConv`: tap `k = 0` is the oldest sample of the
+/// window (`t - K + 1`) and tap `k = K - 1` is the current token (`t`). The reference stores the
+/// window as the *raw* values and appends the current token after them, so a cold start pads with
+/// zeros at the left.
+#[cube(launch)]
+fn short_conv_kernel(
+    x: &Tensor<f32>,          // [B, T, channels] — this step's 3*proj_size values
+    window: &Tensor<f32>,     // [B, channels, K-1] — previous raw window, zeros if cold
+    weight: &Tensor<f32>,     // [channels, K]
+    out: &mut Tensor<f32>,    // [B, T, channels]
+    new_window: &mut Tensor<f32>, // [B, channels, K-1]
+    #[comptime] channels: usize,
+    #[comptime] kernel_size: usize,
+) {
+    // One thread per output position, the pattern `mhc_mix_sum_kernel` uses. Iterating
+    // `seq_len` inside the kernel and taking `T` from `x.len()` proved fragile, and the flat
+    // dispatch covers every `(t, channel)` pair directly.
+    let pos = ABSOLUTE_POS;
+    let out_len = out.len();
+    if pos >= out_len {
+        terminate!()
+    }
+    // Row-major `[steps, channels]`: the position decodes into the step and the channel,
+    // and every read below uses `* channels + channel` in that same row-major order.
+    let steps = out_len / channels;
+    let t = pos / channels;
+    let channel = pos - t * channels;
+    // `new_window` holds `K - 1` slots per channel; its shape gives that directly.
+    let window_len = new_window.len() / channels;
+
+    let mut acc = 0.0f32;
+    #[unroll]
+    for k in 0..kernel_size {
+        // Tap `k` sits `kernel_size - 1 - k` steps behind `t`: tap `K-1` is the current token and
+        // tap 0 the oldest. `offset` is signed so a negative one names the cached window.
+        let offset = t as i32 - (kernel_size as i32 - 1) + k as i32;
+        let value = if offset >= 0 {
+            x[offset as usize * channels + channel]
+        } else {
+            // Before the sequence's first token the window holds the earlier raw samples, oldest
+            // first, so tap `k` of the first step reads window slot `K - 1 + offset`.
+            window[((kernel_size as i32 - 1) + offset) as usize * channels + channel]
+        };
+        acc += value * weight[channel * kernel_size + k];
+    }
+    // `silu` is `x * sigmoid(x)`; one rounding, in registers.
+    out[pos] = acc * (1.0f32 / (1.0f32 + (-acc).exp()));
+
+    // The new window is the `K-1` raw samples that precede the *next* token, oldest first: the
+    // tail of `x` when the sequence reaches back far enough, the old window otherwise. For the
+    // decode step (`T == 1`) that is the whole window shifted left by one plus this token.
+    // Thread 0 of each `(window slot, channel)` writes it, so only the first `steps` positions
+    // participate; the rest skip rather than duplicate the write.
+    if t < window_len {
+        let i = t;
+        // Sample `window_len - i` steps before the end of the (window ++ x) sequence.
+        let back_from_end = window_len - i;
+        let total = window_len + steps;
+        let from_start = total - back_from_end;
+        let value = if from_start < window_len {
+            window[from_start * channels + channel]
+        } else {
+            x[(from_start - window_len) * channels + channel]
+        };
+        new_window[i * channels + channel] = value;
+    }
+}
+
+/// The q|k|v depthwise short convolution and its window update, in one launch.
+///
+/// Replaces three `ShortConv::forward` calls (one per channel group of `proj_size`) and the
+/// `Tensor::cat` that stitches their new windows back into the RDA cache. This is the layout the
+/// reference stores as `ssm_conv1d` `[d_conv, 3 * d_inner]`: one depthwise conv over the whole
+/// packed channel axis.
+///
+/// `x` is `[B, T, 3 * proj_size]`, `window` the previous raw `[B, channels, K-1]` (zeros when the
+/// cache is cold) and `weight` the three conv weights already concatenated along the channel axis,
+/// `[channels, K]`. Returns `(silu(conv(x)) [B, T, channels], new_window [B, channels, K-1])`.
+pub fn short_conv(
+    x: burn::Tensor<3>,
+    window: burn::Tensor<3>,
+    weight: burn::Tensor<2>,
+) -> (burn::Tensor<3>, burn::Tensor<3>) {
+    let [batch_size, seq_len, channels] = x.dims();
+    let [_, kernel_size] = weight.dims();
+    let (out, new_window) = <Dispatch as CustomKernels>::short_conv(
+        x.into_dispatch(),
+        window.into_dispatch(),
+        weight.into_dispatch(),
+    );
+    (
+        // The kernel writes its flat output in channel-major order, so the buffer is read back
+        // as `[channels, seq_len]` and transposed into the reference's `[B, T, channels]`.
+        burn::Tensor::<3>::from_dispatch(out)
+            .reshape([channels, seq_len])
+            .swap_dims(0, 1)
+            .reshape([batch_size, seq_len, channels]),
+        // The window is written row-major as `[channels, K-1]`, so it reshapes directly.
+        burn::Tensor::<3>::from_dispatch(new_window)
+            .reshape([batch_size, channels, kernel_size - 1]),
     )
 }

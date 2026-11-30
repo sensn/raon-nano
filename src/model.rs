@@ -9,6 +9,7 @@ use cubecl::quant::scheme::QuantValue;
 
 use crate::{
     kernels,
+    prof::{StageGuard, enabled, flush},
     text_config::TextConfig,
     text_modules::{
         AttentionMask, Cache, DecoderLayer, DecoderLayerConfig, PerLayerInputs, PerLayerInputsConfig,
@@ -36,6 +37,7 @@ impl TextModel {
         let [batch_size, seq_len] = input_ids.dims();
         let num_streams = self.num_streams;
 
+        let _emb = if enabled() { Some(StageGuard::new(13)) } else { None };
         let embeddings = self.embed_tokens.weight.val();
         let hidden_size = embeddings.dims()[1];
         // The lookup kernel emits one flat [batch * seq_len, hidden] matrix; batch is 1 in this
@@ -51,6 +53,7 @@ impl TextModel {
                 .reshape([batch_size * seq_len, hidden_size]),
         }
         .reshape([batch_size, seq_len, hidden_size]);
+        drop(_emb);
 
         // The per-layer embedding table is a function of the token, so the cache does not take
         // part in it. `None` padding mask means "no padding", matching the reference.
@@ -107,7 +110,9 @@ impl TextModel {
             );
         }
 
+        let _tail = if enabled() { Some(StageGuard::new(15)) } else { None };
         // Mean reduction over the streams, then the final norm.
+        drop(_tail);
         let hidden = stream.mean_dim(2).squeeze_dim::<3>(2); // [B, T, C]
         self.norm.forward(hidden)
     }
@@ -155,6 +160,7 @@ impl TextForCausalLM {
         attention_mask: Option<Tensor<2, Bool>>,
         past_key_values: Option<&mut Cache>,
     ) -> Tensor<3> {
+        flush();
         let hidden_states = self
             .language_model
             .forward(input_ids, attention_mask, past_key_values);
@@ -163,6 +169,7 @@ impl TextForCausalLM {
         // kernel for the single decode token, a matmul over the prefill rows.
         let embeddings = self.language_model.embed_tokens.weight.val();
         let scheme = quant_value(&embeddings);
+        let _head = if enabled() { Some(StageGuard::new(14)) } else { None };
         let out = if hidden_states.dims()[1] == 1 && scheme == Some(QuantValue::Q8F) {
             kernels::q8_lm_head(hidden_states, embeddings)
         } else if hidden_states.dims()[1] == 1 && scheme == Some(QuantValue::Q4F) {
@@ -178,6 +185,7 @@ impl TextForCausalLM {
             };
             hidden_states.matmul(lm_head.unsqueeze_dim::<3>(0))
         };
+        drop(_head);
         out
     }
 }
