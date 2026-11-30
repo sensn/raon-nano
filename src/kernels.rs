@@ -360,6 +360,49 @@ fn q4_gemv_kernel(
     output[pos] = acc;
 }
 
+/// A Q4F GEMV over a **per-tensor** quantized weight.
+///
+/// [`q4_gemv_kernel`] indexes one F32 scale per 64-wide block, which is what a `per_block([64])`
+/// scheme stores. The RDA head projections `b_proj` / `rda_w_proj` are quantized per tensor instead
+/// — their output axis is the head count, 16, too narrow to divide into 64-wide blocks — so a
+/// whole weight carries a single scale and there is no scale index to compute. The packing of the
+/// values is identical; only the scale lookup disappears.
+///
+/// The weight is `[in_dim, out_dim]` and the activation `[in_dim]`, output `[out_dim]`, the same
+/// orientation as [`q4_gemv_kernel`].
+#[cube(launch)]
+fn q4_gemv_per_tensor_kernel(
+    hidden_states: &Tensor<f32>, // [in_dim]
+    weights: &Tensor<u32>,        // [in_dim, out_dim / 8] packed Q4F words
+    scale: &Tensor<f32>,        // [1], the one scale
+    output: &mut Tensor<f32>,     // [out_dim]
+    #[comptime] in_dim: usize,
+    #[comptime] out_dim: usize,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos >= out_dim {
+        terminate!()
+    }
+    let shift = u32::cast_from(pos % 8) * 4u32;
+    let col = pos / 8; // Q4F: 8 units per word
+    let words_per_row = out_dim / 8;
+    let mut acc = 0.0f32;
+    let u = 8usize;
+    for blk in 0..(in_dim / u) {
+        #[unroll]
+        for j in 0..u {
+            let row = blk * u + j;
+            let word_idx = row * words_per_row + col;
+            let word = weights[word_idx];
+            let raw = ((word >> shift) & 15u32) as u8;
+            let signed = ((raw << 4) as i8) >> 4;
+            acc += f32::cast_from(signed) * hidden_states[row];
+        }
+    }
+    // One scale for the whole weight, applied once at the end.
+    output[pos] = acc * scale[0];
+}
+
 /// The Q4 counterpart of [`q8_gemv_partial_sum_kernel`].
 #[cube(launch)]
 fn q4_gemv_partial_sum_kernel(
@@ -502,6 +545,73 @@ fn q4_lm_head_kernel(
     if lane == 0 {
         output[row] = total;
     }
+}
+
+/// The mHC selector's routing coefficients, in one launch.
+///
+/// Replaces the whole `RaonMHC::forward` pre-chart chain: the `cat` of three QFloat parameters,
+/// the dequantize, the RMS scale's `square/mean/sqrt/recip`, the `[N, n*C] x [n*C, 2n+(n-1)^2]`
+/// contraction, the scale multiply and the two `sigmoid` gates.
+///
+/// Burn issues those as ~9 separate kernels, and the tensor involved is
+/// `[(2n + (n-1)^2), n * C] = [17, 6144]` — small enough that every launch is pure overhead. This
+/// kernel walks the *weights* as plain F32 (the caller widens them once), contracts straight from
+/// the flattened stream, and applies the scale and the gates in registers.
+///
+/// The Helmert chart half of `RaonMHC::forward` (E, rho, phi, H) is left in burn: it works on
+/// `[N, n, n]` tensors, where the matmuls are useful work rather than launch overhead.
+#[cube(launch)]
+fn mhc_route_kernel(
+    stream: &Tensor<f32>,      // [N, n * C] flattened selector input
+    weight: &Tensor<f32>,      // [(2n + (n-1)^2), n * C], widened
+    alpha_pre: &Tensor<f32>,   // [1]
+    alpha_post: &Tensor<f32>,  // [1]
+    b_pre: &Tensor<f32>,       // [n]
+    b_post: &Tensor<f32>,      // [n]
+    post_factor: &Tensor<f32>, // [1]
+    eps: &Tensor<f32>,             // [1]
+    out_h_pre: &mut Tensor<f32>,   // [N, n]
+    out_h_post: &mut Tensor<f32>,  // [N, n]
+    out_z: &mut Tensor<f32>,       // [N, 2n + (n-1)^2]
+    #[comptime] n: usize,
+    #[comptime] hidden: usize,
+    #[comptime] n_out: usize, // 2n + (n-1)^2
+) {
+    let pos = ABSOLUTE_POS;
+    let rows = out_h_pre.len() / n;
+    if pos >= rows * n_out {
+        terminate!()
+    }
+    let row = pos / n_out;
+    let col = pos % n_out;
+
+    // The RMS scale of the flattened selector input: one reciprocal per row.
+    let base = row * n * hidden;
+    let mut sum_sq = 0.0f32;
+    for i in 0..(n * hidden) {
+        let v = stream[base + i];
+        sum_sq += v * v;
+    }
+    let inv = 1.0f32 / (sum_sq / (n * hidden) as f32 + eps[0]).sqrt();
+
+    // The contraction: the weight's `col` row dotted with the stream.
+    let w_base = col * n * hidden;
+    let mut acc = 0.0f32;
+    for i in 0..(n * hidden) {
+        acc += weight[w_base + i] * stream[base + i];
+    }
+    let z = acc * inv;
+
+    // The gates, and z passed through for the caller's chart stage.
+    if col < n {
+        let zz = z * alpha_pre[0] + b_pre[col];
+        out_h_pre[row * n + col] = 1.0f32 / (1.0f32 + (-zz).exp());
+    } else if col < 2 * n {
+        let zz = z * alpha_post[0] + b_post[col - n];
+        out_h_post[row * n + (col - n)] =
+            (1.0f32 / (1.0f32 + (-zz).exp())) * post_factor[0];
+    }
+    out_z[pos] = z;
 }
 
 // Will launch vocab_size / num_scans units
@@ -648,6 +758,19 @@ pub trait CustomKernels: Backend {
         hidden_states: FloatTensor<Self>,
         weights: QuantizedTensor<Self>,
     ) -> FloatTensor<Self>;
+
+    /// A Q4F GEMV over a **per-tensor** quantized weight. See [`q4_gemv_per_tensor_kernel`].
+    ///
+    /// The RDA head projections `b_proj` / `rda_w_proj` are the only weights with this scheme:
+    /// their output axis is the head count, 16, so they cannot be quantized per 64-wide block.
+    #[fusion(meta=|_hidden_states: &TensorSpec, weights: &TensorSpec| {
+        let [_in_dim, out_dim] = weights.shape.dims::<2>();
+        TensorSpec::new(Shape::from([out_dim]), DType::F32)
+    })]
+    fn q4_gemv_per_tensor(
+        hidden_states: FloatTensor<Self>,
+        weights: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self>;
     #[fusion(meta=|hidden_states: &TensorSpec, weights: &TensorSpec| {
         // The weight is `[out_dim, in_dim]` and the activation `[1, rows, in_dim]`.
         let [out_dim, in_dim] = weights.shape.dims::<2>();
@@ -670,6 +793,33 @@ pub trait CustomKernels: Backend {
         a_log: FloatTensor<Self>,
         dt_bias: FloatTensor<Self>,
     ) -> FloatTensor<Self>;
+
+    #[fusion(meta=|stream: &TensorSpec, weight: &TensorSpec, _alpha_pre: &TensorSpec, _alpha_post: &TensorSpec, _b_pre: &TensorSpec, _b_post: &TensorSpec, _post_factor: &TensorSpec, _eps: &TensorSpec| {
+        // One spec per output, in declaration order: `h_pre [rows, n]`, `h_post [rows, n]` and
+        // `z [rows, n_out]`. The weight is `[n_out, n * C]`, so its column axis is the flattened
+        // selector width and divides the activation's element count into rows.
+        let [n_out, n_c] = weight.shape.dims::<2>();
+        let rows = stream.shape.num_elements() / n_c;
+        // `_b_pre` is `[n]`, so its element count is the stream count and the gate shapes are
+        // recoverable without a plain argument.
+        let _n_b_pre = _b_pre.shape.num_elements();
+        (
+            TensorSpec::new(Shape::from([rows, _n_b_pre]), DType::F32),
+            TensorSpec::new(Shape::from([rows, _n_b_pre]), DType::F32),
+            TensorSpec::new(Shape::from([rows, n_out]), DType::F32),
+        )
+    })]
+    fn mhc_route(
+        stream: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        alpha_pre: FloatTensor<Self>,
+        alpha_post: FloatTensor<Self>,
+        b_pre: FloatTensor<Self>,
+        b_post: FloatTensor<Self>,
+        post_factor: FloatTensor<Self>,
+        eps: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
 
     #[fusion(meta=|_hidden_states: &TensorSpec, embeddings: &TensorSpec|{
         let [vocab_size, _dim] = embeddings.shape.dims::<2>();
@@ -976,6 +1126,38 @@ impl CustomKernels for CubeBackend {
         );
         reduced
     }
+
+    /// A Q4F GEMV over a **per-tensor** quantized weight.
+    ///
+    /// `quantized_handles` splits the buffer into a values handle and a scale handle whatever
+    /// the scheme, so a `per_tensor` weight arrives as a `[1]` scale and the kernel reads it as
+    /// one float rather than indexing per block.
+    fn q4_gemv_per_tensor(
+        hidden_states: FloatTensor<Self>,
+        weights: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let (values, scales) = weights.quantized_handles().expect("weights must be QFloat");
+        let client = values.client.clone();
+        let device = values.device.clone();
+
+        let [in_dim, out_dim] = weights.shape().dims::<2>();
+        let output = Self::float_empty(Shape::from([out_dim]), &device, FloatDType::F32);
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static((out_dim as u32).div_ceil(cube_dim.x), 1, 1);
+
+        q4_gemv_per_tensor_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            hidden_states.into_tensor_arg(),
+            values.into_tensor_arg(),
+            scales.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            in_dim,
+            out_dim,
+        );
+        output
+    }
     fn q4_gemv_seq(
         hidden_states: FloatTensor<Self>,
         weights: QuantizedTensor<Self>,
@@ -1045,6 +1227,65 @@ impl CustomKernels for CubeBackend {
         );
 
         output
+    }
+
+    /// The mHC selector, fused into one launch. See [`mhc_route_kernel`].
+    ///
+    /// `stream` is the flattened `[N * n * C]` selector input and `weight` the already-widened
+    /// `[(2n + (n-1)^2), n * C]` routing weight. Returns `h_pre [N, n]`, `h_post [N, n]` and the raw
+    /// `z [N, 2n + (n-1)^2]` that the caller's Helmert chart stage consumes; the chart itself is
+    /// left to burn.
+    fn mhc_route(
+        stream: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        alpha_pre: FloatTensor<Self>,
+        alpha_post: FloatTensor<Self>,
+        b_pre: FloatTensor<Self>,
+        b_post: FloatTensor<Self>,
+        post_factor: FloatTensor<Self>,
+        eps: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        let client = stream.client.clone();
+        let device = stream.device.clone();
+
+        // `stream` is flat `[N * n * C]` and the routing weight is `[n_out, n * C]`.
+        let [n_out, n_c] = weight.shape().dims::<2>();
+        // The stream count is the one piece of geometry no tensor names directly, but `b_pre`
+        // is `[n]` — one bias per stream — and the per-stream width follows.
+        let [num_streams] = b_pre.shape().dims::<1>();
+        let hidden = n_c / num_streams;
+        let rows = stream.shape().num_elements() / n_c;
+
+        let h_pre = Self::float_empty(Shape::from([rows, num_streams]), &device, FloatDType::F32);
+        let h_post = Self::float_empty(Shape::from([rows, num_streams]), &device, FloatDType::F32);
+        let z = Self::float_empty(Shape::from([rows, n_out]), &device, FloatDType::F32);
+
+        // One thread per routing row: each walks the whole `n * C` contraction itself.
+        let units = (rows * n_out) as u32;
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static(units.div_ceil(cube_dim.x), 1, 1);
+
+        mhc_route_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            stream.into_tensor_arg(),
+            weight.into_tensor_arg(),
+            alpha_pre.into_tensor_arg(),
+            alpha_post.into_tensor_arg(),
+            b_pre.into_tensor_arg(),
+            b_post.into_tensor_arg(),
+            post_factor.into_tensor_arg(),
+            eps.into_tensor_arg(),
+            h_pre.clone().into_tensor_arg(),
+            h_post.clone().into_tensor_arg(),
+            z.clone().into_tensor_arg(),
+            num_streams,
+            hidden,
+            n_out,
+        );
+
+        (h_pre, h_post, z)
     }
 
     fn q8_lm_head(
@@ -1287,6 +1528,22 @@ pub fn q4_gemv_partial_sum(
     burn::Tensor::<1>::from_dispatch(out).unsqueeze_dims::<3>(&[0, 1])
 }
 
+/// A Q4F GEMV over a **per-tensor** quantized weight, for the single decode token.
+///
+/// The weights that reach this path are quantized per tensor rather than per 64-wide block, so
+/// they carry a single scale instead of one per block. `q4_gemv_partial_sum` and friends assume
+/// the block layout, which is why this is a separate path rather than a branch inside them.
+pub fn q4_gemv_per_tensor(
+    hidden_states: burn::Tensor<3>,
+    weights: burn::Tensor<2>,
+) -> burn::Tensor<3> {
+    let out = <Dispatch as CustomKernels>::q4_gemv_per_tensor(
+        hidden_states.squeeze_dims::<1>(&[0, 1]).into_dispatch(),
+        weights.into_dispatch(),
+    );
+    burn::Tensor::<1>::from_dispatch(out).unsqueeze_dims::<3>(&[0, 1])
+}
+
 /// The Q4 counterpart of [`q8_lm_head`].
 /// The Q4 counterpart of `linear_fwd`'s prefill matmul, for a whole sequence of activations.
 ///
@@ -1325,4 +1582,43 @@ pub fn argmax(logits: burn::Tensor<1>) -> burn::Tensor<1, burn::tensor::Int> {
     let index = <Dispatch as CustomKernels>::argmax_final(partial, partial_indices);
     let out = burn::Tensor::<1, burn::tensor::Int>::from_dispatch(index);
     out
+}
+
+/// The mHC selector, as a burn-side wrapper around [`mhc_route_kernel`].
+///
+/// Takes the streams as `[B, T, n, C]` and the already-widened routing weight
+/// `[(2n + (n-1)^2), n * C]`, and returns the same three tensors the reference's pre-chart stage
+/// produces: `h_pre` and `h_post` as `[N, n]` and the raw routing coefficients `z` as
+/// `[N, 2n + (n-1)^2]` for the Helmert chart that follows.
+pub fn mhc_route(
+    stream: burn::Tensor<4>,
+    weight: burn::Tensor<2>,
+    alpha_pre: burn::Tensor<1>,
+    alpha_post: burn::Tensor<1>,
+    b_pre: burn::Tensor<1>,
+    b_post: burn::Tensor<1>,
+    post_factor: burn::Tensor<1>,
+    eps: burn::Tensor<1>,
+) -> (burn::Tensor<2>, burn::Tensor<2>, burn::Tensor<2>) {
+    let [batch_size, seq_len, num_streams, hidden] = stream.dims();
+    let rows = batch_size * seq_len;
+    let n_out = weight.dims()[0];
+
+    // The kernel reads the streams through one flat `[rows * n * C]` axis and writes flat outputs,
+    // which the caller reshapes to `[rows, n]` and `[rows, n_out]`.
+    let (h_pre, h_post, z) = <Dispatch as CustomKernels>::mhc_route(
+        stream.reshape([rows * num_streams * hidden]).into_dispatch(),
+        weight.into_dispatch(),
+        alpha_pre.into_dispatch(),
+        alpha_post.into_dispatch(),
+        b_pre.into_dispatch(),
+        b_post.into_dispatch(),
+        post_factor.into_dispatch(),
+        eps.into_dispatch(),
+    );
+    (
+        burn::Tensor::<2>::from_dispatch(h_pre).reshape([rows, num_streams]),
+        burn::Tensor::<2>::from_dispatch(h_post).reshape([rows, num_streams]),
+        burn::Tensor::<2>::from_dispatch(z).reshape([rows, n_out]),
+    )
 }

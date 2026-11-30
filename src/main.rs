@@ -368,7 +368,10 @@ fn _chat_with(
                 rep_penalty,
             ); */
             
+                                     let t_fwd = std::time::Instant::now();
                                      let logits = model.forward(next_token.clone(), None, Some(&mut cache));
+          device.sync().unwrap();
+          let fwd_ms = t_fwd.elapsed().as_secs_f64() * 1000.0;
           let logits_1d = logits.squeeze_dims(&[0, 1]);
           next_token = sample_next_token_gpu(
               logits_1d,
@@ -377,6 +380,14 @@ fn _chat_with(
               &mut rng_state,
               &sampler,
           );
+          device.sync().unwrap();
+          if std::env::var("Q4_PROFILE").is_ok() {
+              eprintln!(
+                  "[prof] tok {produced}: forward {fwd_ms:.2} ms  sampler {:.2} ms  ({:.1} tok/s)",
+                  (t_fwd.elapsed().as_secs_f64() * 1000.0) - fwd_ms,
+                  1000.0 / (t_fwd.elapsed().as_secs_f64() * 1000.0),
+              );
+          }
 
 
 

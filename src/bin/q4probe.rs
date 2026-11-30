@@ -12,6 +12,21 @@ use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 
 use raon_nano::kernels;
 
+/// Quantizes a tensor **per tensor** — the scheme the RDA head projections use, because their
+/// output axis is the head count and does not divide into 64-wide blocks.
+fn quantize_per_tensor<const D: usize>(tensor: &Tensor<D>, value: QuantValue) -> Tensor<D> {
+    let scheme = QuantScheme::default()
+        .per_tensor(ScaleDtype::F32)
+        .with_value(value);
+    let range = burn::tensor::quantization::compute_range(
+        &scheme,
+        tensor,
+        &burn::tensor::quantization::Calibration::MinMax,
+    );
+    let qparams = burn::tensor::quantization::compute_q_params(&scheme, range);
+    tensor.clone().quantize(&scheme, qparams)
+}
+
 /// Quantizes a tensor with `per_block([64])` and the given value, on the device.
 fn quantize<const D: usize>(tensor: Tensor<D>, value: QuantValue) -> Tensor<D> {
     let scheme = QuantScheme::default()
@@ -147,9 +162,48 @@ fn probe_lookup(value: QuantValue) {
     assert!(max_diff < 1e-2, "lookup deviation too high for {value:?}: {max_diff}");
 }
 
+/// The per-tensor decode path for `b_proj` / `rda_w_proj`: the only quantized weights whose
+/// scheme is not `per_block([64])`, because their output axis is the head count.
+fn probe_per_tensor() {
+    let device = Device::default();
+    // The model's RDA head projections are `[1536, 16]`; 16 does not divide into 64-wide blocks.
+    let (in_dim, out_dim) = (1536usize, 16usize);
+    let x = Tensor::<1>::random(
+        [in_dim],
+        burn::tensor::Distribution::Normal(0.0, 1.0),
+        &device,
+    );
+    let w = Tensor::<2>::random(
+        [in_dim, out_dim],
+        burn::tensor::Distribution::Normal(0.0, 0.02),
+        &device,
+    );
+    let q = quantize_per_tensor(&w, QuantValue::Q4F);
+
+    let got = kernels::q4_gemv_per_tensor(x.clone().unsqueeze_dims::<3>(&[0, 1]), q.clone());
+    let expected = x
+        .unsqueeze_dim::<2>(0)
+        .unsqueeze_dim::<3>(0)
+        .matmul(q.dequantize().unsqueeze_dim::<3>(0));
+    let got: Vec<f32> = got.reshape([out_dim]).into_data().try_to_vec().unwrap();
+    let expected: Vec<f32> = expected.into_data().try_to_vec().unwrap();
+    let max_diff = got
+        .iter()
+        .zip(expected.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!(
+        "per_tensor q4: len {} vs {}, max diff {max_diff:.3e}",
+        got.len(),
+        expected.len()
+    );
+    assert!(got.len() == expected.len(), "per_tensor length mismatch");
+    assert!(max_diff < 1e-3, "per_tensor deviation too high: {max_diff}");
+}
+
 fn main() {
     probe_lookup(QuantValue::Q8F);
-    probe_lookup(QuantValue::Q4F);
+    probe_per_tensor();
     probe_decode(QuantValue::Q8F);
     probe_decode(QuantValue::Q4F);
     probe_prefill();

@@ -458,11 +458,14 @@ impl RaonMHC {
     /// Route the streams to the coefficients of one site.
     pub fn forward(&self, stream: Tensor<4>) -> (Tensor<2>, Tensor<2>, Tensor<3>) {
         // stream: [B, T, n, C]
-        let [batch_size, seq_len, num_streams, hidden] = stream.dims();
+        let [batch_size, seq_len, n, _hidden] = stream.dims();
         let rows = batch_size * seq_len;
-        let n = num_streams;
 
-        // weight = [phi_pre; phi_post; phi_z] : [(2n + (n-1)^2), n * C]
+        // weight = [phi_pre; phi_post; phi_z] : [(2n + (n-1)^2), n * C], widened once per call.
+        //
+        // The three parameters ride along as QFloat, and a Q8F cat fits burn's quantized matmul
+        // while a Q4F one does not (see 6.2 of Q4_TR.md), so the concatenation is widened to plain
+        // F32 for the routing contraction either way.
         let weight = Tensor::cat(
             vec![
                 self.phi_pre.val(),
@@ -471,43 +474,29 @@ impl RaonMHC {
             ],
             0,
         );
-
-        // The selector weight is a `cat` of quantized parameters, so it rides along as QFloat.
-        // Left that way it reaches burn's quantized matmul, whose shared-memory request depends on
-        // the value's storage width: 8 bits fit this device, 4 bits do not. Dequantizing hands the
-        // same contraction to the plain float matmul, which fuses with the dequantize and fits.
         let weight = match &weight.dtype() {
             burn::tensor::DType::QFloat(_) => weight.dequantize(),
             _ => weight,
         };
 
-        // The RMS scale is applied after the selector GEMM (as in the training reference),
-        // over the whole flattened [n * C] selector input.
-        let inv = (stream
-            .clone()
-            .reshape([1, rows, n * hidden])
-            .square()
-            .mean_dim(2)
-            + self.eps)
-            .sqrt()
-            .recip(); // [1, rows, 1]
-        // [N, 2n + (n-1)^2]
-        let z = stream
-            .reshape([1, rows, n * hidden])
-            .matmul(weight.transpose().unsqueeze_dim::<3>(0))
-            * inv; // [1, rows, 2n + (n-1)^2]
-        let z = z.squeeze_dim::<2>(0);
+        // The routing contraction, the RMS scale and the two gates, in a single launch. Burn would
+        // issue the cat, the dequantize, the five `inv` steps, the matmul, the scale multiply and
+        // the two sigmoids as ~9 separate kernels over an `[17, 6144]` tensor, which on this device
+        // costs far more in scheduling than in work — and the site runs twice per layer per token.
+        let (h_pre, h_post, z) = kernels::mhc_route(
+            stream,
+            weight,
+            self.alpha_pre.val(),
+            self.alpha_post.val(),
+            self.b_pre.val(),
+            self.b_post.val(),
+            Tensor::<1>::from([self.post_factor]),
+            Tensor::<1>::from([self.eps]),
+        );
         let n_mix = (n - 1) * (n - 1);
-        let z_pre = z.clone().slice(s![.., 0..n]);
-        let z_post = z.clone().slice(s![.., n..2 * n]);
+        // Only the residual half of `z` is still needed: the kernel already applied the two
+        // sigmoid gates to the `[0, n)` and `[n, 2n)` halves and returned the coefficients.
         let z_res = z.slice(s![.., 2 * n..2 * n + n_mix]);
-
-        let alpha_pre = self.alpha_pre.val().reshape([1, 1]);
-        let b_pre = self.b_pre.val().unsqueeze_dim::<2>(0);
-        let h_pre = sigmoid(z_pre * alpha_pre + b_pre);
-        let alpha_post = self.alpha_post.val().reshape([1, 1]);
-        let b_post = self.b_post.val().unsqueeze_dim::<2>(0);
-        let h_post = sigmoid(z_post * alpha_post + b_post) * self.post_factor;
 
         let alpha_z = self.res.alpha_z.val().reshape([1, 1]);
         let b_z = self.res.b_z.val().unsqueeze_dim::<2>(0);
@@ -589,17 +578,22 @@ fn softplus(x: Tensor<4>) -> Tensor<4> {
 /// A Q8F weight that is not block-quantized, or any Q4F weight, has no kernel that reads it, so
 /// both take the matmul path against a dequantized copy.
 fn linear_fwd(x: Tensor<3>, weight: Tensor<2>, seq_len: usize) -> Tensor<3> {
-    // The kernels read 64-wide block-quantized weights: Q8F's four values per word and Q4F's eight
-    // are separate kernels, and neither handles a per-tensor scale.
+    // The block schemes are what the split-and-reduce kernels read: Q8F's four values per word and
+    // Q4F's eight both index one F32 scale per 64-wide block. A per-tensor scheme has no such
+    // scale, so it has its own kernel.
     let block_quantized = matches!(&weight.dtype(), burn::tensor::DType::QFloat(scheme)
         if scheme.value == QuantValue::Q8F && scheme.block_scale().is_some());
     let q4_block_quantized = matches!(&weight.dtype(), burn::tensor::DType::QFloat(scheme)
         if scheme.value == QuantValue::Q4F && scheme.block_scale().is_some());
+    let q4_tensor_quantized = matches!(&weight.dtype(), burn::tensor::DType::QFloat(scheme)
+        if scheme.value == QuantValue::Q4F && scheme.tensor_scale().is_some());
 
     if seq_len == 1 && block_quantized {
         kernels::q8_gemv_partial_sum(x, weight)
     } else if seq_len == 1 && q4_block_quantized {
         kernels::q4_gemv_partial_sum(x, weight)
+    } else if seq_len == 1 && q4_tensor_quantized {
+        kernels::q4_gemv_per_tensor(x, weight)
     } else {
         // Anything else — a per-tensor Q8, or a Q4F weight being read at prefill — is dequantized
         // and sent through the plain matmul, which the backend fuses with the dequantize.
@@ -746,10 +740,11 @@ impl RaonRDA {
         let normed = normed.reshape([batch_size, seq_len, self.proj_size]);
         let gated = normed * sigmoid(gate);
 
-        gemv(
+        let out = gemv(
             gated.reshape([batch_size, seq_len, self.proj_size]),
             self.o_proj.weight.val(),
-        )
+        );
+        out
     }
 }
 
@@ -1103,23 +1098,34 @@ impl PerLayerInputs {
 
         // RMSNorm(W_mp e) over the per-layer width axis.
         //
-        // The projection weight is quantized, so burn's own cuBLAS-family *quantized* matmul is
-        // what a `matmul` would select — and that kernel asks for 143360 B of shared memory this
-        // device does not have (64 KiB per cube). Dequantizing first routes the same contraction
-        // through the *plain float* matmul, which fuses with the dequantize and fits. This is the
-        // same reason the Q8 path dequantizes every prefill weight rather than relying on `q_matmul`.
+        // The projection is a batched GEMM over the whole turn, so it reads the weight either
+        // through the Q4 kernel or, for the formats and dtypes without one, through the plain
+        // float matmul. The Q4F case cannot use burn's quantized matmul at all: it asks for
+        // 143360 B of shared memory this device does not have (64 KiB per cube), which is what
+        // Q4_BISECT.md records. A Q8F block-quantized weight keeps the dequantize-and-matmul route,
+        // which fuses with the dequantize and fits.
         let projection = self.embedding_projection.val();
-        let worked = {
-            let w = match &projection.dtype() {
-                burn::tensor::DType::QFloat(_) => projection.dequantize(),
-                _ => projection,
-            };
-            let out = embeddings
-                .reshape([1, batch_size * seq_len, hidden])
-                .matmul(w.transpose().unsqueeze_dim::<3>(0))
-                .squeeze_dim::<2>(0)
-                .reshape([batch_size, seq_len, num_layers, width]);
-            out
+        let worked = match &projection.dtype() {
+            burn::tensor::DType::QFloat(scheme)
+                if scheme.value == QuantValue::Q4F && scheme.block_scale().is_some() =>
+            {
+                kernels::q4_gemv_seq(
+                    embeddings.reshape([1, batch_size * seq_len, hidden]),
+                    projection,
+                )
+                .reshape([batch_size, seq_len, num_layers, width])
+            }
+            _ => {
+                let w = match &projection.dtype() {
+                    burn::tensor::DType::QFloat(_) => projection.dequantize(),
+                    _ => projection,
+                };
+                embeddings
+                    .reshape([1, batch_size * seq_len, hidden])
+                    .matmul(w.transpose().unsqueeze_dim::<3>(0))
+                    .squeeze_dim::<2>(0)
+                    .reshape([batch_size, seq_len, num_layers, width])
+            }
         };
         let projected = self.projection_norm.forward(worked);
 
@@ -1255,10 +1261,12 @@ impl DecoderLayer {
 
         // ---- attention site ---------------------------------------------------
         let (h_pre, h_post, h_res) = self.self_attn_raon_mhc.forward(stream.clone());
+
         let stream_attn = stream.reshape([flat_rows, num_streams, dim]);
+        let aggregated = RaonMHC::aggregate(stream_attn.clone(), h_pre);
         let branch_in = self
             .input_layernorm
-            .forward(RaonMHC::aggregate(stream_attn.clone(), h_pre))
+            .forward(aggregated)
             .reshape([batch_size, seq_len, dim]);
 
         let branch_out = if let Some(linear_attn) = &self.linear_attn {

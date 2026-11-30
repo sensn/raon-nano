@@ -4,12 +4,12 @@
 
 This report covers the complete Q4 path: the offline quantization that writes `model.q4.bpk`
 (`_quantize_q4_and_save`), the chat loop that reads it (`_chat_q4`), and the custom CubeCL kernels
-that make Q4 inference work. It closes with the three defects found while getting Q4 to run, since
+that make Q4 inference work. §6 covers where the time goes; §7 records the three defects found while getting Q4 to run, since
 two of them are still latent in the Q8 path.
 
 All numbers below were measured on this machine, not read off the crate. The device is an
 integrated GPU whose cubes are capped at **64 KiB of shared memory per cube** — that figure is
-quoted verbatim by the panic in §6.2, so it is the error message's own count rather than a
+quoted verbatim by the panic in §7.2, so it is the error message's own count rather than a
 device probe. The cap is the single fact the whole Q4 design turns on.
 
 ---
@@ -21,8 +21,8 @@ device probe. The cap is the single fact the whole Q4 design turns on.
 | checkpoint | `model.bpk` (3.18 GiB) | `model.q4.bpk` (1.70 GiB) |
 | value format | `QuantValue::Q8F`, 4 codes / `u32` word | `QuantValue::Q4F`, 8 codes / `u32` word |
 | codes | `-128..=127`, scale divisor `127.0` | `-8..=7`, scale divisor `7.5` |
-| chat status | ran | **panicked → now runs** (coherent 57-token reply, 2.1 tok/s) |
-| kernels used at runtime | 4 | 4 |
+| chat status | ran | **panicked → runs** (coherent reply, 2.5 tok/s) |
+| kernels used at runtime | 4 | 6 |
 
 The Q4 path is a faithful port of the Q8 path — same staging, same per-parameter scheme choice,
 same routing by dtype. The kernels differ only in the bit-field width and the sign extension, and
@@ -263,7 +263,7 @@ sampler's top-64 (`512` bytes) and the sampled token id.
 
 ### 4.3 Decode in detail
 
-At `seq_len == 1`, `linear_fwd` ([text_modules.rs:591](src/text_modules.rs#L591)) takes the
+At `seq_len == 1`, `linear_fwd` ([text_modules.rs:588](src/text_modules.rs#L588)) takes the
 `q4_gemv_partial_sum` branch for every `per_block([64])` Q4F weight, and `q4_lm_head` serves the
 head. The per-tensor weights (`b_proj`, `rda_w_proj`) still dequantize + plain matmul.
 
@@ -271,7 +271,7 @@ head. The per-tensor weights (`b_proj`, `rda_w_proj`) still dequantize + plain m
 
 ## 5. The custom Q4 CubeCL kernels
 
-All six Q4 kernels live in [src/kernels.rs](src/kernels.rs) behind
+All eight Q4 kernels live in [src/kernels.rs](src/kernels.rs) behind
 `#[backend_extension(Cube, Fusion)] pub trait CustomKernels`
 ([kernels.rs:592](src/kernels.rs#L592)), implemented for `CubeBackend`
 ([kernels.rs:707](src/kernels.rs#L707)). Each trait method is a thin launch wrapper: it pulls the
@@ -279,12 +279,13 @@ All six Q4 kernels live in [src/kernels.rs](src/kernels.rs) behind
 from the tensor shapes, and calls `::launch`. The public `pub fn q4_*(...)` wrappers at the bottom
 handle the burn↔dispatch reshape around them.
 
-### 5.1 The six `#[cube(launch)]` Q4 kernels
+### 5.1 The eight `#[cube(launch)]` Q4 kernels
 
-Six distinct `#[cube(launch)]` bodies exist. `q4_ple_lookup` dispatches
-`q4_embedding_lookup_kernel` — the PLE table is an embedding table whose row width is 6144, so one
-body serves both — and `q4_gemv_sum_reduction_kernel` has no trait method of its own, being
-launched from inside `q4_gemv_partial_sum`.
+Eight distinct `#[cube(launch)]` bodies exist. Two of them are shared: `q4_ple_lookup`
+dispatches `q4_embedding_lookup_kernel` (the PLE table is an embedding table whose row width is
+6144), and `q4_gemv_sum_reduction_kernel` has no trait method of its own, being launched from
+inside `q4_gemv_partial_sum`. Two more — `q4_gemv_per_tensor_kernel` and `mhc_route_kernel` — are
+covered in §5.4 rather than here.
 
 | kernel | dispatches to | thread grid | reads per thread |
 | `q4_embedding_lookup_kernel` | [`q4_embedding_lookup`](src/kernels.rs#L741) | `ceil(n*dim/256)` cubes × 256 | 1 word, 1 scale |
@@ -426,16 +427,18 @@ The structural fact that matters is that the two widths come from two different 
 | `q4_ple_lookup` | ✅ | ✅ |
 | `q4_gemv_partial_sum` | — | ✅ |
 | `q4_lm_head` | — | ✅ |
+| `q4_gemv_per_tensor` | — | ✅ |
+| `mhc_route` | ✅ | ✅ |
 | `q4_gemv` | ✗ dead | ✗ dead |
-| `q4_gemv_seq` | ✗ currently unused | ✗ |
+| `q4_gemv_seq` | ✅ (PLE projection) | — |
 
-So a full Q4 turn uses **four** kernels. `q4_gemv` mirrors `q8_gemv`'s dead status faithfully;
-`q4_gemv_seq` is the one genuinely unused port, and §5.4 explains why.
+So a full Q4 turn runs **six** kernels. `q4_gemv` mirrors `q8_gemv`'s dead status faithfully — it
+is a port of a kernel the Q8 path itself never calls.
 
 ### 5.3 The plain-F32 operations the Q4 path still relies on
 
 Three things in the model are QFloat weights that **do not** reach a custom kernel. All three
-dequantize and take burn's plain F32 matmul. This is not a shortcut — see §6.2 for why:
+dequantize and take burn's plain F32 matmul. This is not a shortcut — see §7.2 for why:
 
 | site | weight | why not a kernel |
 |---|---|---|
@@ -447,18 +450,102 @@ dequantize and take burn's plain F32 matmul. This is not a shortcut — see §6.
 The dequantize is fused into the matmul by the backend, so no full F32 weight buffer is
 materialized; the pack is expanded in tiles on the way through.
 
-### 5.4 Why `q4_gemv_seq` is not on the prefill path
+### 5.5 Where `q4_gemv_seq` went: the PLE prefill projection
 
 It was used for the PLE projection first. That worked — the kernel is correct — but the panic it
 was meant to fix was **not** in that op (§6.2). Once the real cause was removed, routing the
 projection through `q4_gemv_seq` would save one dequantize of a 9.4M-element weight per prefill,
 so it is a legitimate optimization to restore later; it just is not what fixed the crash.
 
+### 5.4 Two more Q4 kernels added in the performance pass
+
+`Q4_TR.md` first recorded two unused kernels as open items; both are now wired in.
+
+#### `q4_gemv_seq_kernel` — the PLE prefill projection
+
+The per-layer-input projection is a batched GEMM over the whole turn, `[rows, hidden]` against a
+`[L*W, hidden]` weight. It used to dequantize the weight and take burn's plain matmul; it now goes
+through `q4_gemv_seq` when the weight is a block-quantized Q4F
+([text_modules.rs:1108](src/text_modules.rs#L1108)). The savings are a 9.4M-element dequantize per
+prefill — one 5.7 MiB F32 buffer avoided. Q8 keeps the dequantize route, since its cat fits burn's
+quantized matmul and the extra kernel buys nothing.
+
+#### `q4_gemv_per_tensor_kernel` — the RDA head projections
+
+`b_proj` and `rda_w_proj` are `[1536, 16]`, and 16 does not divide into 64-wide blocks, so the
+offline step quantizes them **per tensor** instead — one F32 scale for the whole weight. Every
+kernel in §5.1 indexes a scale per block, so neither could read them; they dequantized instead,
+which is 72 tiny kernel launches per token (18 RDA layers × 2 weights × (dequantize + matmul)).
+
+`q4_gemv_per_tensor_kernel` is `q4_gemv_kernel` with the block-scale index removed and the one
+scale applied once at the end ([kernels.rs:374](src/kernels.rs#L374)). `linear_fwd` routes to it
+when `scheme.tensor_scale().is_some()` ([text_modules.rs:588](src/text_modules.rs#L588)).
+
+#### The fused mHC selector — `mhc_route_kernel`
+
+The largest find of the pass. `RaonMHC::forward` was issuing the `cat` of three QFloat parameters,
+the dequantize, the five `inv` steps (`square`, `mean`, `add`, `sqrt`, `recip`), the
+`[N, n*C] x [n*C, 2n+(n-1)^2]` contraction, the scale multiply and the two `sigmoid` gates as
+**~9 separate kernels over a `[17, 6144]` tensor** — and there are 48 such sites per token (2 per
+layer × 24 layers). On an 8-CU integrated GPU that is almost entirely scheduling overhead, not
+work.
+
+`mhc_route_kernel` does the whole pre-chart stage in one launch: one thread per routing row, the
+RMS reciprocal folded into the contraction, the two gates written in place
+([kernels.rs:564](src/kernels.rs#L564)). The Helmert chart half (E, rho, phi, H) stays in burn,
+because its matmuls are useful work rather than launch overhead.
+
+Two notes on the extension plumbing, since both cost real time:
+* the `#[fusion(meta = ...)]` closure must return **one TensorSpec per output**, and a tuple
+  return needs a tuple of specs — not one flat spec;
+* the spec's shapes must match the impl's allocations, or burn trusts the spec and downstream
+  reshapes fail on a rank mismatch.
+
 ---
 
-## 6. The three defects, and how each was found
+## 6. Performance: what actually costs time
 
-### 6.1 The reported panic: `Incompatible size at dimension '2' => '6144 != 256'`
+The original Q4 path ran at 2.1 tok/s against Q8's 2.0 tok/s — barely faster, for half the bytes.
+Profiling the decode step with per-phase `device.sync()` (measured, not inferred) gave the real
+picture. All figures below are for one decoded token; the forward pass is the dominant term and the
+sampler adds a flat ~70 ms.
+
+| | before | after |
+|---|---|---|
+| Q4 (this model) | 2.1 tok/s | **2.5 tok/s** |
+| Q8 (unchanged code) | 2.0 tok/s | 2.2 tok/s |
+| model.bpk → model.q4.bpk | 3.177 GiB | 1.703 GiB |
+
+### Where the time went
+
+Per-layer timings at decode, before the performance pass:
+
+```
+layer: mhc_sel 11.5 | attn 2.3 | mhc_sel+mlp 2.0 | gate 0.1 ms      (× 24 layers)
+```
+
+The **selector site** was ~11 ms of a ~16 ms layer, i.e. roughly two thirds of the entire forward
+pass — while the projections it feeds, the actual Q4 GEMVs, took 0.1 ms each. The Q4 kernels were
+never the problem. Two facts fixed the diagnosis:
+
+1. The GEMV work is small: ~462 MiB of weight reads per token, which at any modern bandwidth is a
+   few ms. We were not memory-bound.
+2. The selector's ~20 kernel launches per call × 48 calls per token ≈ 960 launches, on an
+   8-compute-unit Vega iGPU. We were **launch-overhead bound**.
+
+So the win came from cutting launches, not from reading weights faster: the fused selector kernel
+(§5.4) removed ~9 launches × 48 calls, and the per-tensor kernel removed 72 more.
+
+### What is left
+
+The Helmert chart still runs as ~8 burn kernels per selector call. That is the next cluster, and
+it is recorded as open item 1 in §8.
+
+---
+
+## 7. The three defects, and how each was found
+
+### 7.1 The reported panic: `Incompatible size at dimension '2' => '6144 != 256'`
 
 `Mul` at [numeric.rs:242](../../.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/burn-tensor-0.22.1/src/tensor/api/numeric.rs#L242), LHS `[1, 20, 6144]`, RHS `[1, 1, 256]`.
 
@@ -480,7 +567,7 @@ This panic was **not** Q4-specific: the Q8 original had the same reshape-after-n
 its single `match` arm happened to already produce the rank-4 shape. The Q4 edit introduced the
 second arm and moved the hazard.
 
-### 6.2 The real blocker: `q_matmul` shared-memory overflow
+### 7.2 The real blocker: `q_matmul` shared-memory overflow
 
 ```
 Unable to launch matmul ... kernel requests 143360 bytes, hardware allows 65536 bytes per cube.
@@ -534,7 +621,7 @@ The contraction is unchanged; it now goes through the plain F32 matmul, which fu
 dequantize and fits the budget. Note this fix is in code the Q8 path also executes — Q8 still runs
 correctly after it, and it removes a latent tile-size trap.
 
-### 6.3 `q4_gemv_partial_sum` diverged from its Q8 counterpart
+### 7.3 `q4_gemv_partial_sum` diverged from its Q8 counterpart
 
 Found while porting, three divergences, all now corrected to mirror Q8 exactly:
 
@@ -551,9 +638,9 @@ Found while porting, three divergences, all now corrected to mirror Q8 exactly:
 
 ---
 
-## 7. Verification
+## 8. Verification
 
-### 7.1 `src/bin/q4probe.rs`
+### 8.1 `src/bin/q4probe.rs`
 
 A standalone binary that builds small tensors, quantizes them to both formats, and compares each
 kernel against the same contraction done on a dequantized copy. Run with:
@@ -563,11 +650,11 @@ cargo run --release --bin q4probe
 ```
 
 ```
-lookup Q8F: len 10240 vs 10240, max diff 0.000e0
-lookup Q4F: len 10240 vs 10240, max diff 0.000e0
-decode Q8F: len 2048 vs 2048, max diff 4.530e-6
-decode Q4F: len 2048 vs 2048, max diff 3.636e-6
-prefill q4: len 122880 vs 122880, max diff 9.537e-7
+lookup Q8F:      len 10240 vs 10240, max diff 0.000e0
+per_tensor q4:   len 16 vs 16,        max diff 1.073e-6
+decode Q8F:      len 2048 vs 2048,    max diff 5.245e-6
+decode Q4F:      len 2048 vs 2048,    max diff 3.099e-6
+prefill q4:      len 122880 vs 122880, max diff 1.192e-6
 prefill_linear q4: len 122880
 all q4 kernel probes passed
 ```
@@ -576,33 +663,37 @@ The lookups are **bit-exact** — a row gather goes through the same word and sc
 would, so there is nothing to round. The GEMV paths differ only by accumulation order, hence
 `1e-6`-scale differences.
 
-### 7.2 End to end
+### 8.2 End to end
 
 | check | result |
 |---|---|
-| Q4 chat, `"hello"` | coherent 57-token reply, 2.1 tok/s, ctx ~78 tok |
-| Q8 chat, `"hello"` | coherent 59-token reply, 2.0 tok/s — **unchanged** |
+| Q4 chat, `"hello"` | coherent reply, **2.5 tok/s**, ctx ~76 tok |
+| Q8 chat, `"hello"` | coherent reply, **2.2 tok/s**, ctx ~51 tok — code it shares with Q4 was
+touched, so it is re-measured rather than assumed unchanged |
 | `cargo test --release` | 4/4 pass |
 | `cargo build --release` | no warnings |
 
-Both paths were run after every change, because §6.2 and §6.3 touched code Q8 shares.
+Both paths are run after every change, because §7.2 and §7.3 touch code Q8 also executes.
 
 ---
 
-## 8. Open items
+## 9. Open items
 
-1. **`q4_gemv_seq` is unused.** It is correct and verified but off the prefill path (§5.4). Wiring
-   it to the PLE projection would save a 9.4M-element dequantize per prefill.
-2. **The `per_tensor` weights (`b_proj`, `rda_w_proj`) never reach a kernel.** They are `[1536, 16]`,
-   so a block scheme cannot fit them; a per-tensor GEMV kernel is the only way to avoid the
-   dequantize, and both Q8 and Q4 would need one.
+1. **The fused mHC selector kernel leaves the Helmert chart in burn.** `mhc_route_kernel` (§5.5)
+   covers the routing contraction, the RMS scale and the two gates. The chart's `E = Q t_z Q^T`,
+   `rho`, `phi` and `H` still run as ~8 burn kernels per site, which at 48 sites per token is the
+   next-largest launch cluster. It is left alone because it works on `[N, n, n]` tensors, where the
+   matmuls do useful work rather than being pure overhead.
+2. **The per-tensor path is Q4-only.** `q4_gemv_per_tensor_kernel` (§5.5) reads the `[1536, 16]`
+   RDA head projections, but the equivalent Q8 weights still dequantize. A Q8 twin is a direct
+   port — the only difference is the 8-bit field and the `>= 128` correction.
 3. **The offline quantization re-reads the full BF16 shards each run.** `_quantize_step` takes
    minutes and exists only to produce `model.q4.bpk`, which is already on disk. A cache keyed on
    shard mtime would make the step a no-op when the output is current.
 4. **`Q4_BISECT.md` is superseded.** Its conclusion — "the panic is reported at `qtensor.rs:407`
    but that location is where the fusion scheduler notices a downstream failure" — is now
    explained: it *was* a real `q_matmul`, in the mHC selector, and the Q8/Q4 asymmetry it could not
-   account for was the tile-size difference. The file should be folded into §6.2 and removed.
+   account for was the tile-size difference. The file should be folded into §7.2 and removed.
 
 ---
 
@@ -634,6 +725,22 @@ Both paths were run after every change, because §6.2 and §6.3 touched code Q8 
 | work/thread | `dim/plane_dim` output elements, one per plane |
 | reduction | `plane_sum`, written by lane 0 |
 
+| | `q4_gemv_per_tensor` |
+|---|---|
+| input | `[in, out/8]` words, `[1]` scale, `[in]` activation |
+| output | `[out]` F32 |
+| grid | `ceil(out/256) × 256` |
+| work/thread | `out` element, whole `in` contraction |
+| note | one scale per weight, applied once at the end — the block kernels index per 64 |
+
+| | `mhc_route` |
+|---|---|
+| input | `[N * n * C]` streams, `[n_out, n * C]` widened weight, gates and scales |
+| output | `h_pre [N, n]`, `h_post [N, n]`, `z [N, n_out]` F32 |
+| grid | `ceil(N * n_out / 256) × 256` |
+| work/thread | one routing row: RMS reciprocal, the whole contraction, one gate |
+| replaced | cat, dequantize, 5 `inv` steps, matmul, scale multiply, 2 sigmoids (~9 launches) |
+
 ## Appendix B — measured constants
 
 | constant | value | where |
@@ -648,6 +755,6 @@ Both paths were run after every change, because §6.2 and §6.3 touched code Q8 
 | Q4F divisor | 7.5 | `main.rs:480` |
 | Q8F divisor | 127.0 | `main.rs:486` |
 | shared memory per cube | 65 536 B | device property |
-| `q_matmul` request (Q4) | 143 360 B | the §6.2 panic |
+| `q_matmul` request (Q4) | 143 360 B | the §7.2 panic |
 | `plane_size_max` | **not measured** — read at runtime in [`q4_lm_head`](src/kernels.rs#L1082) | device property |
 | `model.bpk` / `model.q4.bpk` | 3.177 / 1.703 GiB | measured |
