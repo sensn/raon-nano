@@ -22,6 +22,23 @@ use crate::{
 // Chunk width of the RDA prefill scan (see [`burn_chunkwise_rda`]).
 pub const RDA_CHUNK_SIZE: usize = 64;
 
+//DEBUG
+// At top of src/text_modules.rs:
+use std::sync::atomic::{AtomicUsize, Ordering};
+pub static Q8_GEMV_HITS: AtomicUsize = AtomicUsize::new(0);
+pub static F32_GEMV_HITS: AtomicUsize = AtomicUsize::new(0);
+pub static MATMUL_FALLBACK_HITS: AtomicUsize = AtomicUsize::new(0);
+pub static RDA_KERNEL_HITS: AtomicUsize = AtomicUsize::new(0);
+//
+//Debug timer
+use std::sync::atomic::{AtomicBool, AtomicU64};
+pub static DIAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub static TIME_MHC_US: AtomicU64 = AtomicU64::new(0);
+pub static TIME_ATTN_US: AtomicU64 = AtomicU64::new(0);
+pub static TIME_MLP_US: AtomicU64 = AtomicU64::new(0);
+pub static TIME_PLE_GATE_US: AtomicU64 = AtomicU64::new(0);
+
+
 // ---------------------------------------------------------------------------------------------
 // RMSNorm
 // ---------------------------------------------------------------------------------------------
@@ -127,15 +144,23 @@ fn l2norm<const D: usize>(x: Tensor<D>, eps: f32) -> Tensor<D> {
 /// l2-normalised, `log_alpha` is the channel-wise log decay and `beta` the scalar write rate.
 /// Returns `out [B, T, H, V]` and the final state `[B, H, V, K]`.
 pub fn burn_recurrent_rda(
-    q: Tensor<4>,        // [B, T, H, K]
-    k: Tensor<4>,        // [B, T, H, K]
-    v: Tensor<4>,        // [B, T, H, V]
-    log_alpha: Tensor<4>, // [B, T, H, K]
-    beta: Tensor<3>,     // [B, T, H]
+    q: Tensor<4>,             // [B, T, H, K]
+    k: Tensor<4>,             // [B, T, H, K]
+    v: Tensor<4>,             // [B, T, H, V]
+    log_alpha: Tensor<4>,     // [B, T, H, K]
+    beta: Tensor<3>,          // [B, T, H]
     state: Option<Tensor<4>>, // [B, H, V, K]
 ) -> (Tensor<4>, Tensor<4>) {
     let [batch_size, seq_len, num_heads, key_dim] = k.dims();
     let [_, _, _, value_dim] = v.dims();
+
+      if batch_size == 1 && seq_len == 1 {
+        if let Some(s) = state {
+            RDA_KERNEL_HITS.fetch_add(1, Ordering::Relaxed);
+            return kernels::rda_recurrent_step(q, k, v, log_alpha, beta, s);
+        }
+    }
+
 
     let mut state = match state {
         Some(s) => s,
@@ -432,6 +457,43 @@ pub struct RaonMHC {
 }
 
 impl RaonMHC {
+    /// Fused route + aggregate for decode (`B = 1, T = 1`).
+    pub fn route_and_aggregate(
+        &self,
+        stream: Tensor<4>,
+    ) -> (Tensor<3>, Tensor<2>, Tensor<3>) {
+        let [batch_size, seq_len, num_streams, hidden] = stream.dims();
+        if batch_size == 1 && seq_len == 1 {
+            return kernels::mhc_route_and_agg_f32(
+                stream,
+                self.phi_pre.val(),
+                self.phi_post.val(),
+                self.res.phi_z.val(),
+                self.alpha_pre.val(),
+                self.alpha_post.val(),
+                self.res.alpha_z.val(),
+                self.b_pre.val(),
+                self.b_post.val(),
+                self.res.b_z.val(),
+                self.res.eta.val(),
+                self.helmert.clone(),
+                self.chart_base.clone(),
+                num_streams,
+                hidden,
+                self.eps,
+                self.post_factor,
+            );
+        }
+
+        let (h_pre, h_post, h_res) = self.forward(stream.clone());
+        let branch_in = RaonMHC::aggregate(
+            stream.reshape([batch_size * seq_len, num_streams, hidden]),
+            h_pre,
+        )
+        .reshape([batch_size, seq_len, hidden]);
+        (branch_in, h_post, h_res)
+    }
+
     /// ``[N, n, C]`` fp32 streams -> ``[N, C]`` branch input.
     pub fn aggregate(stream_f32: Tensor<3>, h_pre: Tensor<2>) -> Tensor<2> {
         let rows = h_pre.dims()[0];
@@ -449,7 +511,14 @@ impl RaonMHC {
         h_post: Tensor<2>,     // [N, n]
         h_res: Tensor<3>,      // [N, n, n]
     ) -> Tensor<3> {
-        // einsum("bij,bjc->bic", h_res, stream_f32)
+        // Decode fast-path (`N = batch * seq == 1`): fuse `h_res @ streams + h_post * branch_out`
+        // into a single CubeCL kernel launch instead of a batched 4x4 matmul + broadcast ops.
+        let [rows, _n, _dim] = stream_f32.dims();
+        if rows == 1 {
+            return kernels::mhc_mix(stream_f32, branch_out, h_post, h_res);
+        }
+
+        // Prefill / multi-token path: einsum("bij,bjc->bic", h_res, stream_f32) + outer product.
         let mixed = h_res.matmul(stream_f32);
         mixed + h_post.unsqueeze_dim::<3>(2) * branch_out.unsqueeze_dim::<3>(1)
     }
@@ -458,6 +527,28 @@ impl RaonMHC {
     pub fn forward(&self, stream: Tensor<4>) -> (Tensor<2>, Tensor<2>, Tensor<3>) {
         // stream: [B, T, n, C]
         let [batch_size, seq_len, num_streams, hidden] = stream.dims();
+        if batch_size == 1 && seq_len == 1 {
+            return kernels::mhc_route(
+                stream,
+                self.phi_pre.val(),
+                self.phi_post.val(),
+                self.res.phi_z.val(),
+                self.alpha_pre.val(),
+                self.alpha_post.val(),
+                self.res.alpha_z.val(),
+                self.b_pre.val(),
+                self.b_post.val(),
+                self.res.b_z.val(),
+                self.res.eta.val(),
+                self.helmert.clone(),
+                self.chart_base.clone(),
+                num_streams,
+                hidden,
+                self.eps,
+                self.post_factor,
+            );
+        }
+
         let rows = batch_size * seq_len;
         let n = num_streams;
 
@@ -525,6 +616,8 @@ impl RaonMHC {
     }
 }
 
+
+
 #[derive(Config, Debug)]
 pub struct MHCConfig {}
 
@@ -575,14 +668,35 @@ fn softplus(x: Tensor<4>) -> Tensor<4> {
 /// `seq_len == 1` (decode). Weights that do not divide into 64-wide blocks — the RDA head
 /// projections `b_proj` / `rda_w_proj`, whose `out_dim` is the number of heads — are quantized
 /// per tensor instead and must go through the matmul path even at `seq_len == 1`.
+// src/kernels.rs
+
+
+// src/text_modules.rs
 fn linear_fwd(x: Tensor<3>, weight: Tensor<2>, seq_len: usize) -> Tensor<3> {
-    let block_quantized = matches!(weight.dtype(), burn::tensor::DType::QFloat(scheme) if scheme.block_scale().is_some());
-    if seq_len == 1 && block_quantized {
-        kernels::q8_gemv_partial_sum(x, weight)
+    let [in_dim, _out_dim] = weight.dims();
+    if seq_len == 1 && in_dim % 8 == 0 {
+        match weight.dtype() {
+            burn::tensor::DType::QFloat(scheme) if scheme.block_scale().is_some() => {
+                Q8_GEMV_HITS.fetch_add(1, Ordering::Relaxed);
+                kernels::q8_gemv_partial_sum(x, weight)
+            }
+            burn::tensor::DType::F32 => {
+                F32_GEMV_HITS.fetch_add(1, Ordering::Relaxed);
+                kernels::f32_gemv_partial_sum(x, weight)
+            }
+            _ => {
+                MATMUL_FALLBACK_HITS.fetch_add(1, Ordering::Relaxed);
+                x.matmul(weight.unsqueeze_dim::<3>(0))
+            }
+        }
     } else {
+        MATMUL_FALLBACK_HITS.fetch_add(1, Ordering::Relaxed);
         x.matmul(weight.unsqueeze_dim::<3>(0))
     }
 }
+
+
+
 
 /// Raon Delta Attention layer: gated delta-rule linear attention with short convolutions and a
 /// write gate.
@@ -1075,15 +1189,22 @@ impl PerLayerInputs {
         let width = self.width;
 
         // RMSNorm(W_mp e) over the per-layer width axis
-        let projected = self
-            .projection_norm
-            .forward(
-                embeddings
-                    .reshape([1, batch_size * seq_len, hidden])
-                    .matmul(self.embedding_projection.val().transpose().unsqueeze_dim::<3>(0))
-                    .squeeze_dim::<2>(0)
-                    .reshape([batch_size, seq_len, num_layers, width]),
-            );
+        let proj_in = if batch_size == 1 && seq_len == 1 {
+            kernels::f32_gemv_t_partial_sum(embeddings, self.embedding_projection.val())
+                .reshape([batch_size, seq_len, num_layers, width])
+        } else {
+            embeddings
+                .reshape([1, batch_size * seq_len, hidden])
+                .matmul(
+                    self.embedding_projection
+                        .val()
+                        .transpose()
+                        .unsqueeze_dim::<3>(0),
+                )
+                .squeeze_dim::<2>(0)
+                .reshape([batch_size, seq_len, num_layers, width])
+        };
+        let projected = self.projection_norm.forward(proj_in);
 
         // T[token] * sqrt(width) — row gather from the table. Gathering the whole sequence in one
         // kernel keeps the table as the flat `[vocab, L*W]` weight the checkpoint ships it as,
@@ -1094,6 +1215,7 @@ impl PerLayerInputs {
         (projected + rows * (width as f32).sqrt()) * (1.0 / 2.0f32.sqrt())
     }
 }
+
 
 #[derive(Config, Debug)]
 pub struct PerLayerInputsConfig {}
@@ -1135,17 +1257,26 @@ pub struct PerLayerInputGate {
 impl PerLayerInputGate {
     /// `stream [B, T, n, C]`, `layer_input [B, T, width]` -> `[B, T, n, C]`.
     pub fn forward(&self, stream: Tensor<4>, layer_input: Tensor<3>) -> Tensor<4> {
+        let [batch_size, seq_len, _, _] = stream.dims();
         // The mean of the streams is the unnormalized post-FFN state.
         let hidden = stream.clone().mean_dim(2).squeeze_dim::<3>(2); // [B, T, C]
-        // Both parameters keep the reference's layout, so both GEMMs transpose them.
-        let gate_w = self.gate.val().transpose().unsqueeze_dim::<3>(0); // [1, hidden, width]
-        let gated = gelu_approximate(hidden.matmul(gate_w)); // [B, T, width]
-        let gated = gated * layer_input;
-        let proj_w = self.projection.val().transpose().unsqueeze_dim::<3>(0); // [1, width, hidden]
-        let delta = self.output_norm.forward(gated.matmul(proj_w)); // [B, T, C]
+        let gated = if batch_size == 1 && seq_len == 1 {
+            gelu_approximate(kernels::f32_gemv_t_partial_sum(hidden, self.gate.val())) * layer_input
+        } else {
+            let gate_w = self.gate.val().transpose().unsqueeze_dim::<3>(0); // [1, hidden, width]
+            gelu_approximate(hidden.matmul(gate_w)) * layer_input
+        };
+        let projected = if batch_size == 1 && seq_len == 1 {
+            kernels::f32_gemv_t_partial_sum(gated, self.projection.val())
+        } else {
+            let proj_w = self.projection.val().transpose().unsqueeze_dim::<3>(0); // [1, width, hidden]
+            gated.matmul(proj_w)
+        };
+        let delta = self.output_norm.forward(projected); // [B, T, C]
         stream + delta.unsqueeze_dim::<4>(2)
     }
 }
+
 
 #[derive(Config, Debug)]
 pub struct PerLayerInputGateConfig {}
@@ -1170,10 +1301,12 @@ impl PerLayerInputGateConfig {
 // decoder layer
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub enum AttentionMask {
     Full(Tensor<4, Bool>),
     Linear(Tensor<2, Bool>),
 }
+
 
 /// One Raon_mHC-wired layer: attention site, MLP site, then the layer's per-layer input.
 #[derive(Module, Debug)]
@@ -1191,7 +1324,7 @@ pub struct DecoderLayer {
 }
 
 impl DecoderLayer {
-    #[allow(clippy::too_many_arguments)]
+           #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         stream: Tensor<4>, // [B, T, n, C]
@@ -1202,14 +1335,26 @@ impl DecoderLayer {
     ) -> Tensor<4> {
         let [batch_size, seq_len, num_streams, dim] = stream.dims();
         let flat_rows = batch_size * seq_len;
+        let diag = seq_len == 1 && DIAG_ACTIVE.load(Ordering::Relaxed);
+        let sync_gpu = |dev: &Device| {
+            if diag {
+                dev.sync().unwrap();
+            }
+        };
+
+        let dev = stream.device();
+        sync_gpu(&dev);
+        let t0 = std::time::Instant::now();
 
         // ---- attention site ---------------------------------------------------
-        let (h_pre, h_post, h_res) = self.self_attn_raon_mhc.forward(stream.clone());
+        let (agg_attn, h_post, h_res) = self
+            .self_attn_raon_mhc
+            .route_and_aggregate(stream.clone());
         let stream_attn = stream.reshape([flat_rows, num_streams, dim]);
-        let branch_in = self
-            .input_layernorm
-            .forward(RaonMHC::aggregate(stream_attn.clone(), h_pre))
-            .reshape([batch_size, seq_len, dim]);
+        let branch_in = self.input_layernorm.forward(agg_attn);
+
+        sync_gpu(&dev);
+        let t1 = std::time::Instant::now();
 
         let branch_out = if let Some(linear_attn) = &self.linear_attn {
             linear_attn.forward(branch_in, token_mask, cache)
@@ -1223,6 +1368,9 @@ impl DecoderLayer {
             panic!("Decoder Layer must have either self_attn or linear_attn initialized")
         };
 
+        sync_gpu(&dev);
+        let t2 = std::time::Instant::now();
+
         let rows = RaonMHC::mix(
             stream_attn,
             branch_out.reshape([flat_rows, dim]),
@@ -1231,16 +1379,24 @@ impl DecoderLayer {
         );
 
         // ---- MLP site ---------------------------------------------------------
-        let (h_pre, h_post, h_res) = self
+        let (agg_mlp, h_post, h_res) = self
             .mlp_raon_mhc
-            .forward(rows.clone().reshape([batch_size, seq_len, num_streams, dim]));
+            .route_and_aggregate(rows.clone().reshape([batch_size, seq_len, num_streams, dim]));
         let stream_f32 = rows.reshape([flat_rows, num_streams, dim]);
-        let branch_in = self
-            .post_attention_layernorm
-            .forward(RaonMHC::aggregate(stream_f32.clone(), h_pre))
-            .reshape([batch_size, seq_len, dim]);
+        let branch_in = self.post_attention_layernorm.forward(agg_mlp);
+
+        sync_gpu(&dev);
+        let t3 = std::time::Instant::now();
+
         let branch_out = self.mlp.forward(branch_in);
+
+        sync_gpu(&dev);
+        let t4 = std::time::Instant::now();
+
         let stream = RaonMHC::mix(stream_f32, branch_out.reshape([flat_rows, dim]), h_post, h_res);
+
+        sync_gpu(&dev);
+        let t5 = std::time::Instant::now();
 
         // ---- per-layer input gate --------------------------------------------
         let mut stream = stream.reshape([batch_size, seq_len, num_streams, dim]);
@@ -1249,6 +1405,18 @@ impl DecoderLayer {
                 per_layer_input.expect("per_layer_embedding_dim is set but the input is missing");
             stream = gate.forward(stream, per_layer_input);
         }
+
+        sync_gpu(&dev);
+        let t6 = std::time::Instant::now();
+
+        if diag {
+            let mhc_us = (t1 - t0 + (t3 - t2) + (t5 - t4)).as_micros() as u64;
+            TIME_MHC_US.fetch_add(mhc_us, Ordering::Relaxed);
+            TIME_ATTN_US.fetch_add((t2 - t1).as_micros() as u64, Ordering::Relaxed);
+            TIME_MLP_US.fetch_add((t4 - t3).as_micros() as u64, Ordering::Relaxed);
+            TIME_PLE_GATE_US.fetch_add((t6 - t5).as_micros() as u64, Ordering::Relaxed);
+        }
+
         stream
     }
 

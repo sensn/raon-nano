@@ -7,3 +7,4 @@ model-tied-lm-head.safetensors
 tokenizer.json
 cubecl.log
 /vendor*.safetensors
+model.q4.bpk

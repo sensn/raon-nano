@@ -34,54 +34,61 @@ impl TextModel {
     ) -> Tensor<3> {
         let [batch_size, seq_len] = input_ids.dims();
         let num_streams = self.num_streams;
+        let device = &input_ids.device();
 
+        // 1. Hoist both the token embedding lookup and the 6 GiB PLE lookup to the very front
+        //    of the graph so the global table reads overlap before any layer compute starts.
         let embeddings = self.embed_tokens.weight.val();
         let hidden_size = embeddings.dims()[1];
-        // The lookup kernel emits one flat [batch * seq_len, hidden] matrix; batch is 1 in this
-        // chat loop, so the rows are the sequence.
         let inputs_embeds =
-            kernels::q8_embedding_lookup(embeddings.clone(), input_ids.clone())
+            kernels::q8_embedding_lookup(embeddings, input_ids.clone())
                 .reshape([batch_size, seq_len, hidden_size]);
 
-        // The per-layer embedding table is a function of the token, so the cache does not take
-        // part in it. `None` padding mask means "no padding", matching the reference.
-        let token_mask = match &attention_mask {
-            Some(mask)
-                if mask.dims() == [batch_size, seq_len] && !mask.clone().all().into_scalar::<bool>() =>
-            {
-                Some(mask.clone())
-            }
-            _ => None,
-        };
         let per_layer = self.per_layer_inputs.forward(input_ids, inputs_embeds.clone());
 
-        // 4-stream expansion of the residual: [B, T, n, C]
+        // 2. Build masks ONCE outside the layer loop.
+        //    - During single-token decode (`seq_len == 1`) with no padding mask, every cached token
+        //      is visible, so no causal mask allocation is needed at all.
+        let kv_len = past_key_values.as_ref().map_or(0, |c| {
+            self.layers
+                .iter()
+                .enumerate()
+                .find_map(|(idx, l)| l.self_attn.as_ref().map(|_| c.seq_len(idx)))
+                .unwrap_or(0)
+        });
+        let total_len = kv_len + seq_len;
+
+        let full_mask = if seq_len == 1 && attention_mask.is_none() {
+            None
+        } else {
+            let causal_mask = Tensor::<2, Bool>::triu_mask(
+                [seq_len, total_len],
+                (kv_len + 1) as i64,
+                device,
+            )
+            .unsqueeze_dims::<4>(&[0, 1]);
+
+            match &attention_mask {
+                Some(pad_mask) => {
+                    Some(pad_mask.clone().unsqueeze_dims::<4>(&[1, 2]) | causal_mask)
+                }
+                None => Some(causal_mask.expand([batch_size, 1, seq_len, total_len])),
+            }
+        };
+
+        let linear_mask = attention_mask.clone().map(AttentionMask::Linear);
+        let token_mask = attention_mask;
+
+        // 3. 4-stream expansion of the residual: [B, T, n, C]
         let mut stream = inputs_embeds
             .unsqueeze_dim::<4>(2)
             .expand([batch_size, seq_len, num_streams, hidden_size]);
 
         for (index, layer) in self.layers.iter().enumerate() {
             let mask = if layer.self_attn.is_some() {
-                // MLA layers keep a growing KV cache; the offset comes from their own cache.
-                let kv_len = past_key_values
-                    .as_ref()
-                    .map_or(0, |c| c.seq_len(index));
-                let total_len = kv_len + seq_len;
-                let causal_mask = Tensor::<2, Bool>::triu_mask(
-                    [seq_len, total_len],
-                    (kv_len + 1) as i64,
-                    &stream.device(),
-                )
-                .unsqueeze_dims::<4>(&[0, 1]);
-                let full_mask = match &attention_mask {
-                    Some(pad_mask) => {
-                        Some(pad_mask.clone().unsqueeze_dims::<4>(&[1, 2]) | causal_mask)
-                    }
-                    None => Some(causal_mask.expand([batch_size, 1, seq_len, total_len])),
-                };
-                full_mask.map(AttentionMask::Full)
+                full_mask.clone().map(AttentionMask::Full)
             } else {
-                attention_mask.clone().map(AttentionMask::Linear)
+                linear_mask.clone()
             };
 
             let layer_input = per_layer

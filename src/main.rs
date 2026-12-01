@@ -19,7 +19,7 @@ use raon_nano::{
 };
 use tokenizers::Tokenizer;
 
-
+use raon_nano::text_modules::{F32_GEMV_HITS, MATMUL_FALLBACK_HITS, Q8_GEMV_HITS, RDA_KERNEL_HITS};
 
 /// Special tokens of `chat_template.jinja` (ChatML markers, looked up in the tokenizer).
 /// Written as escape sequences so the bytes on disk are unambiguous.
@@ -27,7 +27,7 @@ const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
 
 fn main() {
-    // _quantize_and_save();
+  //  _quantize_and_save();
     chat();
 }
 
@@ -78,29 +78,7 @@ fn sample_next_token_gpu(
         }
     }
 
-  /*  // 1. GPU Repetition Penalty over recent window
-    if !generated.is_empty() && cfg.rep_penalty != 1.0 && cfg.rep_window > 0 {
-        let mut seen = std::collections::HashSet::with_capacity(cfg.rep_window);
-        let recent_ids: Vec<i32> = generated
-            .iter()
-            .rev()
-            .take(cfg.rep_window)
-            .filter(|&&id| seen.insert(id))
-            .map(|&id| id as i32)
-            .collect();
 
-        if !recent_ids.is_empty() {
-            let indices = Tensor::<1, Int>::from_ints(recent_ids.as_slice(), device);
-            let vals = logits.clone().gather(0, indices.clone());
-            let pos_mask = vals.clone().greater_elem(0.0);
-            let penalized = vals
-                .clone()
-                .div_scalar(cfg.rep_penalty)
-                .mask_where(pos_mask.bool_not(), vals.clone().mul_scalar(cfg.rep_penalty));
-            logits = logits.scatter(0, indices, penalized - vals, IndexingUpdateOp::Add);
-        }
-    }
-*/
        // 2. Fast Greedy Path (uses your custom CubeCL argmax kernel directly on GPU)
     if cfg.temperature <= 0.0 || cfg.top_k == 1 {
         return kernels::argmax(logits).reshape([1, 1]);
@@ -158,99 +136,6 @@ fn sample_next_token_gpu(
 
     Tensor::<1, Int>::from_ints([chosen].as_slice(), device).unsqueeze_dim::<2>(0)
 }
-
-
-
-//---------GPU SAMPLER END--------
-/// sample_next_token Helper Function
-/// They pull the 1D logits tensor ([vocab_size]) to the CPU, penalize recently generated tokens, apply 
-/// temperature + Top-P filtering, and return a [1, 1] Int tensor on device:
-/*fn next_rand_f32(state: &mut u64) -> f32 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    (*state >> 40) as f32 / (1u64 << 24) as f32
-}
-
-fn sample_next_token(
-    logits_1d: Tensor<1>,
-    generated: &[u32],
-    device: &Device,
-    rng_state: &mut u64,
-    temperature: f32,
-    top_p: f32,
-    rep_penalty: f32,
-) -> Tensor<2, Int> {
-    let mut logits: Vec<f32> = logits_1d.into_data().to_vec().unwrap();
-
-    // 1. Apply repetition penalty over the last 128 generated tokens
-    let mut seen = std::collections::HashSet::new();
-    for &id in generated.iter().rev().take(128) {
-        if seen.insert(id) {
-            let idx = id as usize;
-            if idx < logits.len() {
-                if logits[idx] > 0.0 {
-                    logits[idx] /= rep_penalty;
-                } else {
-                    logits[idx] *= rep_penalty;
-                }
-            }
-        }
-    }
-
-    // 2. Greedy fallback if temperature <= 0.0
-    if temperature <= 0.0 {
-        let best_idx = logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i as i32)
-            .unwrap_or(0);
-        return Tensor::<1, Int>::from_ints([best_idx].as_slice(), device).unsqueeze_dim::<2>(0);
-    }
-
-    // 3. Temperature scaling + Softmax
-    let max_logit = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let mut probs: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .map(|(i, &l)| (i, ((l - max_logit) / temperature).exp()))
-        .collect();
-    let sum: f32 = probs.iter().map(|(_, p)| p).sum();
-    for (_, p) in &mut probs {
-        *p /= sum;
-    }
-
-    // 4. Top-P (nucleus) filtering
-    probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut cumulative = 0.0;
-    let mut cutoff = probs.len();
-    for (i, (_, p)) in probs.iter().enumerate() {
-        cumulative += p;
-        if cumulative >= top_p {
-            cutoff = i + 1;
-            break;
-        }
-    }
-    probs.truncate(cutoff);
-
-    // 5. Sample from the truncated distribution
-    let total_p: f32 = probs.iter().map(|(_, p)| p).sum();
-    let mut r = next_rand_f32(rng_state) * total_p;
-    let mut chosen = probs[0].0 as i32;
-    for (idx, p) in probs {
-        r -= p;
-        if r <= 0.0 {
-            chosen = idx as i32;
-            break;
-        }
-    }
-
-    Tensor::<1, Int>::from_ints([chosen].as_slice(), device).unsqueeze_dim::<2>(0)
-}
-
-
-*/
 
 /// Commands:
 /// /reset => fresh conversation
@@ -421,29 +306,6 @@ fn chat() {
             Tensor::<1, Int>::from_ints(ids_i32.as_slice(), &device).unsqueeze_dim::<2>(0);
         // Prefill scores every position; the next token is the last row's argmax.
        
-     /*   let logits = model.forward(input_ids, None, Some(&mut cache));
-        let vocab_size = logits.dims()[2];
-        let last_logits = logits
-            .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
-            .reshape([vocab_size]);
-        let mut next_token = sample_next_token(
-            last_logits,
-            &[],
-            &device,
-            &mut rng_state,
-            temperature,
-            top_p,
-            rep_penalty,
-        );*/
-        //GPU SAMPLING FIRST DRAFT//
-    /*            let logits = model.forward(input_ids, None, Some(&mut cache));
-        let vocab_size = logits.dims()[2];
-        let last_logits = logits
-            .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
-            .reshape([vocab_size]);
-        let mut next_token = kernels::argmax(last_logits).reshape([1, 1]);
-       */ 
-        //
               let logits = model.forward(input_ids, None, Some(&mut cache));
       let vocab_size = logits.dims()[2];
       let last_logits = logits
@@ -451,8 +313,6 @@ fn chat() {
           .reshape([vocab_size]);
       let mut next_token =
           sample_next_token_gpu(last_logits, &[], &device, &mut rng_state, &sampler);
-
-
 
         // Fold the prefill graph before decoding: the fused kernel keeps its intermediate buffers
         // alive, and the decode step needs room for its own.
@@ -486,27 +346,62 @@ fn chat() {
                 print!("{new_text}");
                 std::io::stdout().flush().unwrap();
             }
-            produced += 1;
+                        produced += 1;
             total_tokens += 1;
 
-           // let logits = model.forward(next_token.clone(), None, Some(&mut cache));
+                        let logits = if produced == 2 {
+                use std::sync::atomic::Ordering;
+                use raon_nano::text_modules::{
+                    DIAG_ACTIVE, TIME_ATTN_US, TIME_MHC_US, TIME_MLP_US, TIME_PLE_GATE_US,
+                };
+                Q8_GEMV_HITS.store(0, Ordering::Relaxed);
+                F32_GEMV_HITS.store(0, Ordering::Relaxed);
+                MATMUL_FALLBACK_HITS.store(0, Ordering::Relaxed);
+                RDA_KERNEL_HITS.store(0, Ordering::Relaxed);
+                TIME_MHC_US.store(0, Ordering::Relaxed);
+                TIME_ATTN_US.store(0, Ordering::Relaxed);
+                TIME_MLP_US.store(0, Ordering::Relaxed);
+                TIME_PLE_GATE_US.store(0, Ordering::Relaxed);
+                DIAG_ACTIVE.store(true, Ordering::Relaxed);
+                device.sync().unwrap();
+                let t_step = Instant::now();
 
-            // next_token = logits.argmax(2).reshape([1, 1]);
-           // next_token = kernels::argmax(logits.squeeze_dims(&[0, 1])).reshape([1, 1]);
-        
-    /*                let logits = model.forward(next_token.clone(), None, Some(&mut cache));
-            let logits_1d = logits.squeeze_dims(&[0, 1]);
-            next_token = sample_next_token(
+                let logits = model.forward(next_token.clone(), None, Some(&mut cache));
+                device.sync().unwrap();
+                DIAG_ACTIVE.store(false, Ordering::Relaxed);
+
+                eprintln!(
+                    "\n[diag tok 2] {:.1} ms | q8_gemv={} f32_gemv={} matmul_fallback={} rda_kernel={}\n  breakdown: mhc={:.1}ms attn={:.1}ms mlp={:.1}ms ple_gate={:.1}ms",
+                    t_step.elapsed().as_secs_f32() * 1000.0,
+                    Q8_GEMV_HITS.load(Ordering::Relaxed),
+                    F32_GEMV_HITS.load(Ordering::Relaxed),
+                    MATMUL_FALLBACK_HITS.load(Ordering::Relaxed),
+                    RDA_KERNEL_HITS.load(Ordering::Relaxed),
+                    TIME_MHC_US.load(Ordering::Relaxed) as f64 / 1000.0,
+                    TIME_ATTN_US.load(Ordering::Relaxed) as f64 / 1000.0,
+                    TIME_MLP_US.load(Ordering::Relaxed) as f64 / 1000.0,
+                    TIME_PLE_GATE_US.load(Ordering::Relaxed) as f64 / 1000.0,
+                );
+                logits
+            } else {
+                model.forward(next_token.clone(), None, Some(&mut cache))
+            };
+
+
+            let logits_1d = logits.squeeze_dim::<2>(0).squeeze_dim::<1>(0);
+            next_token = sample_next_token_gpu(
                 logits_1d,
                 &generated,
                 &device,
                 &mut rng_state,
-                temperature,
-                top_p,
-                rep_penalty,
-            ); */
+                &sampler,
+            );
+
             
-                                     let logits = model.forward(next_token.clone(), None, Some(&mut cache));
+        /*    produced += 1;
+            total_tokens += 1;
+
+          let logits = model.forward(next_token.clone(), None, Some(&mut cache));
           let logits_1d = logits.squeeze_dims(&[0, 1]);
           next_token = sample_next_token_gpu(
               logits_1d,
@@ -514,10 +409,7 @@ fn chat() {
               &device,
               &mut rng_state,
               &sampler,
-          );
-
-
-
+          );  */
         }
 
         let tail: String = tokenizer
@@ -808,55 +700,69 @@ fn _quantize_and_save() {
     let mut model = TextForCausalLMConfig::new().init(&config, &device);
     println!("Initializing raon-1-nano...");
 
-    // The block width the kernels read, and the block width the block scheme is built with.
     const BLOCK: usize = 64;
     let block_scheme = QuantScheme::default()
         .per_block([BLOCK as u8], ScaleDtype::F32)
         .with_value(QuantValue::Q8F);
-    let tensor_scheme = QuantScheme::default()
-        .per_tensor(ScaleDtype::F32)
-        .with_value(QuantValue::Q8F);
-
-    let mut quantizers = [
-        Quantizer::new(Calibration::MinMax, block_scheme),
-        Quantizer::new(Calibration::MinMax, tensor_scheme),
-    ];
+    let mut quantizer = Quantizer::new(Calibration::MinMax, block_scheme);
 
     let t0 = Instant::now();
     _load_shards(&mut model.language_model, &config, &device);
     println!("loaded in {:.1}s", t0.elapsed().as_secs_f32());
 
-    // The PLE table arrives already quantized, straight from the adapter: its F32 copy is the
-    // one buffer that does not fit on the device, so `HostCastAdapter` packs it as Q8F while the
-    // BF16 source is the only thing resident.
-    //
-    // The embedding doubles as `lm_head`, so it is quantized to the same block scheme the lookup
-    // and lm_head kernels read.
+    // Quantize embed_tokens / lm_head
     let embedding = std::mem::replace(
         &mut model.language_model.embed_tokens.weight,
         Param::from_tensor(Tensor::zeros([1, 1], &device)),
     );
-    model.language_model.embed_tokens.weight = _quantize(embedding, &mut quantizers, BLOCK);
+    model.language_model.embed_tokens.weight = _quantize_block(embedding, &mut quantizer, BLOCK);
     device.sync().unwrap();
     println!("embedding quantized");
 
     for i in 0..config.num_hidden_layers {
         let layer = &mut model.language_model.layers[i];
-        // Every projection of a raon layer is a bias-free `Linear`, so they all take the Q8F path.
-        // The scheme is picked per weight by its trailing axis, the same way the kernels read it.
+
+        // 1. Dense MLP projections
         for linear in layer.mlp_mut() {
-            linear.weight = _quantize(linear.weight.clone(), &mut quantizers, BLOCK);
+            let w = std::mem::replace(
+                &mut linear.weight,
+                Param::from_tensor(Tensor::zeros([1, 1], &device)),
+            );
+            linear.weight = _quantize_block(w, &mut quantizer, BLOCK);
         }
+
+        // 2. MLA projections
         if let Some(self_attn) = &mut layer.self_attn {
             for linear in self_attn.projs_mut() {
-                linear.weight = _quantize(linear.weight.clone(), &mut quantizers, BLOCK);
+                let w = std::mem::replace(
+                    &mut linear.weight,
+                    Param::from_tensor(Tensor::zeros([1, 1], &device)),
+                );
+                linear.weight = _quantize_block(w, &mut quantizer, BLOCK);
             }
         }
+
+        // 3. RDA projections: quantize only weights whose trailing axis fits 64-wide blocks
+        //    (q, k, v, g, out_proj), leaving f_a, f_b, b_proj, and rda_w_proj at F32
+        //    per llama-quant.cpp.
         if let Some(linear_attn) = &mut layer.linear_attn {
             for linear in linear_attn.projs_mut() {
-                linear.weight = _quantize(linear.weight.clone(), &mut quantizers, BLOCK);
+                let fits_block = linear
+                    .weight
+                    .dims()
+                    .last()
+                    .is_some_and(|&w| w % BLOCK == 0 && w >= BLOCK);
+
+                if fits_block {
+                    let w = std::mem::replace(
+                        &mut linear.weight,
+                        Param::from_tensor(Tensor::zeros([1, 1], &device)),
+                    );
+                    linear.weight = _quantize_block(w, &mut quantizer, BLOCK);
+                }
             }
         }
+
         device.sync().unwrap();
         if i % 4 == 0 || i == config.num_hidden_layers - 1 {
             println!("layer {i}/{} quantized", config.num_hidden_layers - 1);
@@ -866,6 +772,36 @@ fn _quantize_and_save() {
     model.save_file("./model.bpk").unwrap();
     println!("saved ./model.bpk in {:.1}s total", t0.elapsed().as_secs_f32());
 }
+
+fn _quantize_block<const D: usize>(
+    param: Param<Tensor<D>>,
+    quantizer: &mut Quantizer,
+    block: usize,
+) -> Param<Tensor<D>> {
+    if matches!(param.val().dtype(), burn::tensor::DType::QFloat(_)) {
+        return param;
+    }
+
+    let fits_block = param
+        .dims()
+        .last()
+        .is_some_and(|&w| w % block == 0 && w >= block);
+
+    if !fits_block {
+        return param;
+    }
+
+    let tensor = param.val();
+    let range = burn::tensor::quantization::compute_range(
+        &quantizer.scheme,
+        &tensor,
+        &quantizer.calibration,
+    );
+    let qparams = burn::tensor::quantization::compute_q_params(&quantizer.scheme, range);
+
+    Param::from_tensor(tensor.quantize(&quantizer.scheme, qparams))
+}
+
 
 /// Quantizes a parameter, picking the scheme by its trailing axis.
 ///
