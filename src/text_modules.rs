@@ -757,10 +757,6 @@ impl RaonRDA {
 
         let gemv = |x: Tensor<3>, weight: Tensor<2>| linear_fwd(x, weight, seq_len);
 
-        let q = gemv(hidden_states.clone(), self.q_proj.weight.val());
-        let k = gemv(hidden_states.clone(), self.k_proj.weight.val());
-        let v = gemv(hidden_states.clone(), self.v_proj.weight.val());
-        let gate = gemv(hidden_states.clone(), self.g_proj.weight.val());
         let beta_raw = gemv(hidden_states.clone(), self.b_proj.weight.val());
         let rda_delta = gemv(hidden_states.clone(), self.rda_w_proj.weight.val());
         let decay_raw = gemv(
@@ -772,11 +768,22 @@ impl RaonRDA {
         let has_state = conv_state.is_some();
         let recurrent_state = cache.as_ref().and_then(|c| c.recurrent_states[self.layer_idx].clone());
 
-        let gated = if batch_size == 1 && seq_len == 1 && has_state {
+        let gated = if batch_size == 1
+            && seq_len == 1
+            && has_state
+            && matches!(self.q_proj.weight.val().dtype(), burn::tensor::DType::QFloat(_))
+        {
+            Q8_GEMV_HITS.fetch_add(4, Ordering::Relaxed);
+            let qkvg = kernels::q8_gemv_4way(
+                hidden_states.clone(),
+                self.q_proj.weight.val(),
+                self.k_proj.weight.val(),
+                self.v_proj.weight.val(),
+                self.g_proj.weight.val(),
+            );
+
             let (q, k, v, next_conv, log_alpha, beta) = kernels::rda_prep_step(
-                q,
-                k,
-                v,
+                qkvg.clone(),
                 self.q_conv1d.weight.val(),
                 self.k_conv1d.weight.val(),
                 self.v_conv1d.weight.val(),
@@ -803,13 +810,18 @@ impl RaonRDA {
 
             kernels::head_rmsnorm_gate(
                 out,
-                gate,
+                qkvg,
                 self.o_norm.weight.val(),
                 self.o_norm.eps as f32,
                 self.num_heads,
                 self.head_dim,
             )
         } else {
+            let q = gemv(hidden_states.clone(), self.q_proj.weight.val());
+            let k = gemv(hidden_states.clone(), self.k_proj.weight.val());
+            let v = gemv(hidden_states.clone(), self.v_proj.weight.val());
+            let gate = gemv(hidden_states.clone(), self.g_proj.weight.val());
+
             // Raw q|k|v window state: [B, 3 * proj_size, K - 1]
             let (q_hist, k_hist, v_hist) = match conv_state {
                 Some(state) => {
@@ -1170,7 +1182,20 @@ pub struct RaonMLP {
 
 impl RaonMLP {
     pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        let seq_len = x.dims()[1];
+        let [batch_size, seq_len, _] = x.dims();
+        if batch_size == 1
+            && seq_len == 1
+            && matches!(self.gate_proj.weight.val().dtype(), burn::tensor::DType::QFloat(_))
+        {
+            Q8_GEMV_HITS.fetch_add(2, Ordering::Relaxed);
+            let act = kernels::q8_gemv_2way_swiglu(
+                x,
+                self.gate_proj.weight.val(),
+                self.up_proj.weight.val(),
+            );
+            return linear_fwd(act, self.down_proj.weight.val(), 1);
+        }
+
         let gate = linear_fwd(x.clone(), self.gate_proj.weight.val(), seq_len);
         let up = linear_fwd(x, self.up_proj.weight.val(), seq_len);
         linear_fwd(silu(gate) * up, self.down_proj.weight.val(), seq_len)
@@ -1181,6 +1206,7 @@ impl RaonMLP {
         vec![&mut self.gate_proj, &mut self.up_proj, &mut self.down_proj]
     }
 }
+
 
 #[derive(Config, Debug)]
 pub struct RaonMLPConfig {}

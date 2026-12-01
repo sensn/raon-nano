@@ -349,7 +349,7 @@ fn chat() {
                         produced += 1;
             total_tokens += 1;
 
-                        let logits = if produced == 2 {
+                                   let logits = if produced == 2 && std::env::var_os("RAON_DIAG").is_some() {
                 use std::sync::atomic::Ordering;
                 use raon_nano::text_modules::{
                     DIAG_ACTIVE, TIME_ATTN_US, TIME_MHC_US, TIME_MLP_US, TIME_PLE_GATE_US,

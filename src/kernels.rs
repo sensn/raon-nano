@@ -10,11 +10,209 @@ use burn::{
 };
 use cubecl::prelude::*;
 
+// Public wrappers in `src/kernels.rs`:
+pub fn q8_gemv_4way(
+    hidden_states: burn::Tensor<3>,
+    w0: burn::Tensor<2>,
+    w1: burn::Tensor<2>,
+    w2: burn::Tensor<2>,
+    w3: burn::Tensor<2>,
+) -> burn::Tensor<1> {
+    let out = <Dispatch as CustomKernels>::q8_gemv_4way(
+        hidden_states.squeeze_dim::<2>(0).squeeze_dim::<1>(0).into_dispatch(),
+        w0.into_dispatch(),
+        w1.into_dispatch(),
+        w2.into_dispatch(),
+        w3.into_dispatch(),
+    );
+    burn::Tensor::<1>::from_dispatch(out)
+}
+
+pub fn q8_gemv_2way_swiglu(
+    hidden_states: burn::Tensor<3>,
+    w0: burn::Tensor<2>,
+    w1: burn::Tensor<2>,
+) -> burn::Tensor<3> {
+    let out = <Dispatch as CustomKernels>::q8_gemv_2way_swiglu(
+        hidden_states.squeeze_dim::<2>(0).squeeze_dim::<1>(0).into_dispatch(),
+        w0.into_dispatch(),
+        w1.into_dispatch(),
+    );
+    burn::Tensor::<3>::from_dispatch(out)
+}
+
+
+#[cube(launch)]
+fn q8_gemv_4way_partial_sum_kernel(
+    hidden_states: &Tensor<f32>, // [in_dim]
+    w0: &Tensor<u32>,            // [in_dim, out_dim / 4]
+    s0: &Tensor<f32>,            // [in_dim, out_dim / 64]
+    w1: &Tensor<u32>,            // [in_dim, out_dim / 4]
+    s1: &Tensor<f32>,            // [in_dim, out_dim / 64]
+    w2: &Tensor<u32>,            // [in_dim, out_dim / 4]
+    s2: &Tensor<f32>,            // [in_dim, out_dim / 64]
+    w3: &Tensor<u32>,            // [in_dim, out_dim / 4]
+    s3: &Tensor<f32>,            // [in_dim, out_dim / 64]
+    output: &mut Tensor<f32>,    // [num_splits, 4 * out_dim]
+    #[comptime] in_dim: usize,
+    #[comptime] out_dim: usize,
+    #[comptime] num_splits: usize,
+) {
+    let pos = usize::cast_from(CUBE_POS_X * 256 + UNIT_POS);
+    let total_out = 4 * out_dim;
+    if pos >= total_out {
+        terminate!()
+    }
+    let split = usize::cast_from(CUBE_POS_Y);
+    let chunk_size = in_dim / num_splits;
+    let row_start = chunk_size * split;
+
+    let mat_idx = pos / out_dim;
+    let local_pos = pos % out_dim;
+
+    let words_per_row = out_dim / 4;
+    let num_scales = out_dim / 64;
+    let shift = (u32::cast_from(local_pos) % 4) * 8u32;
+    let col = local_pos / 4;
+    let scale_col = local_pos / 64;
+
+    let mut acc = 0.0f32;
+    let u = 8usize;
+    if mat_idx == 0 {
+        for blk in 0..(chunk_size / u) {
+            #[unroll]
+            for j in 0..u {
+                let i = row_start + blk * u + j;
+                let word = w0[words_per_row * i + col];
+                let raw = (word >> shift) & 255u32;
+                let signed = i32::cast_from(raw) - i32::cast_from(raw >= 128u32) * 256;
+                acc += f32::cast_from(signed) * hidden_states[i] * s0[i * num_scales + scale_col];
+            }
+        }
+    } else if mat_idx == 1 {
+        for blk in 0..(chunk_size / u) {
+            #[unroll]
+            for j in 0..u {
+                let i = row_start + blk * u + j;
+                let word = w1[words_per_row * i + col];
+                let raw = (word >> shift) & 255u32;
+                let signed = i32::cast_from(raw) - i32::cast_from(raw >= 128u32) * 256;
+                acc += f32::cast_from(signed) * hidden_states[i] * s1[i * num_scales + scale_col];
+            }
+        }
+    } else if mat_idx == 2 {
+        for blk in 0..(chunk_size / u) {
+            #[unroll]
+            for j in 0..u {
+                let i = row_start + blk * u + j;
+                let word = w2[words_per_row * i + col];
+                let raw = (word >> shift) & 255u32;
+                let signed = i32::cast_from(raw) - i32::cast_from(raw >= 128u32) * 256;
+                acc += f32::cast_from(signed) * hidden_states[i] * s2[i * num_scales + scale_col];
+            }
+        }
+    } else {
+        for blk in 0..(chunk_size / u) {
+            #[unroll]
+            for j in 0..u {
+                let i = row_start + blk * u + j;
+                let word = w3[words_per_row * i + col];
+                let raw = (word >> shift) & 255u32;
+                let signed = i32::cast_from(raw) - i32::cast_from(raw >= 128u32) * 256;
+                acc += f32::cast_from(signed) * hidden_states[i] * s3[i * num_scales + scale_col];
+            }
+        }
+    }
+
+    output[total_out * split + pos] = acc;
+}
+
+#[cube(launch)]
+fn q8_gemv_2way_partial_sum_kernel(
+    hidden_states: &Tensor<f32>, // [in_dim]
+    w0: &Tensor<u32>,            // [in_dim, out_dim / 4]
+    s0: &Tensor<f32>,            // [in_dim, out_dim / 64]
+    w1: &Tensor<u32>,            // [in_dim, out_dim / 4]
+    s1: &Tensor<f32>,            // [in_dim, out_dim / 64]
+    output: &mut Tensor<f32>,    // [num_splits, 2 * out_dim]
+    #[comptime] in_dim: usize,
+    #[comptime] out_dim: usize,
+    #[comptime] num_splits: usize,
+) {
+    let pos = usize::cast_from(CUBE_POS_X * 256 + UNIT_POS);
+    let total_out = 2 * out_dim;
+    if pos >= total_out {
+        terminate!()
+    }
+    let split = usize::cast_from(CUBE_POS_Y);
+    let chunk_size = in_dim / num_splits;
+    let row_start = chunk_size * split;
+
+    let mat_idx = pos / out_dim;
+    let local_pos = pos % out_dim;
+
+    let words_per_row = out_dim / 4;
+    let num_scales = out_dim / 64;
+    let shift = (u32::cast_from(local_pos) % 4) * 8u32;
+    let col = local_pos / 4;
+    let scale_col = local_pos / 64;
+
+    let mut acc = 0.0f32;
+    let u = 8usize;
+    if mat_idx == 0 {
+        for blk in 0..(chunk_size / u) {
+            #[unroll]
+            for j in 0..u {
+                let i = row_start + blk * u + j;
+                let word = w0[words_per_row * i + col];
+                let raw = (word >> shift) & 255u32;
+                let signed = i32::cast_from(raw) - i32::cast_from(raw >= 128u32) * 256;
+                acc += f32::cast_from(signed) * hidden_states[i] * s0[i * num_scales + scale_col];
+            }
+        }
+    } else {
+        for blk in 0..(chunk_size / u) {
+            #[unroll]
+            for j in 0..u {
+                let i = row_start + blk * u + j;
+                let word = w1[words_per_row * i + col];
+                let raw = (word >> shift) & 255u32;
+                let signed = i32::cast_from(raw) - i32::cast_from(raw >= 128u32) * 256;
+                acc += f32::cast_from(signed) * hidden_states[i] * s1[i * num_scales + scale_col];
+            }
+        }
+    }
+
+    output[total_out * split + pos] = acc;
+}
+
+#[cube(launch)]
+fn q8_swiglu_reduction_kernel(
+    input: &Tensor<f32>,      // [num_splits, 2 * dim]
+    output: &mut Tensor<f32>, // [1, 1, dim]
+    #[comptime] dim: usize,
+    #[comptime] num_splits: usize,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos >= dim {
+        terminate!()
+    }
+    let total_out = 2 * dim;
+    let mut gate_acc = 0.0f32;
+    let mut up_acc = 0.0f32;
+    #[unroll]
+    for i in 0..num_splits {
+        gate_acc += input[total_out * i + pos];
+        up_acc += input[total_out * i + dim + pos];
+    }
+    let silu_gate = gate_acc / (1.0f32 + f32::exp(-gate_acc));
+    output[pos] = silu_gate * up_acc;
+}
+
+
 #[allow(clippy::too_many_arguments)]
 pub fn rda_prep_step(
-    q_in: burn::Tensor<3>,        // [1, 1, proj_size]
-    k_in: burn::Tensor<3>,        // [1, 1, proj_size]
-    v_in: burn::Tensor<3>,        // [1, 1, proj_size]
+    qkvg: burn::Tensor<1>,        // [4 * proj_size]
     w_q: burn::Tensor<2>,         // [proj_size, K]
     w_k: burn::Tensor<2>,         // [proj_size, K]
     w_v: burn::Tensor<2>,         // [proj_size, K]
@@ -38,12 +236,9 @@ pub fn rda_prep_step(
     burn::Tensor<3>,
 ) {
     let proj_size = num_heads * head_dim;
-let bound = gate_lower_bound.unwrap_or(1.0); // valid log lower bounds are always <= 0.0
-
+    let bound = gate_lower_bound.unwrap_or(1.0);
     let (q, k, v, next_conv, log_alpha, beta) = <Dispatch as CustomKernels>::rda_prep_step(
-        q_in.reshape([proj_size]).into_dispatch(),
-        k_in.reshape([proj_size]).into_dispatch(),
-        v_in.reshape([proj_size]).into_dispatch(),
+        qkvg.into_dispatch(),
         w_q.into_dispatch(),
         w_k.into_dispatch(),
         w_v.into_dispatch(),
@@ -71,7 +266,7 @@ let bound = gate_lower_bound.unwrap_or(1.0); // valid log lower bounds are alway
 
 pub fn head_rmsnorm_gate(
     x: burn::Tensor<4>,           // [1, 1, num_heads, head_dim]
-    gate: burn::Tensor<3>,        // [1, 1, proj_size]
+    qkvg: burn::Tensor<1>,        // [4 * proj_size]
     norm_weight: burn::Tensor<1>, // [head_dim]
     eps: f32,
     num_heads: usize,
@@ -80,7 +275,7 @@ pub fn head_rmsnorm_gate(
     let proj_size = num_heads * head_dim;
     let out = <Dispatch as CustomKernels>::head_rmsnorm_gate(
         x.reshape([proj_size]).into_dispatch(),
-        gate.reshape([proj_size]).into_dispatch(),
+        qkvg.into_dispatch(),
         norm_weight.into_dispatch(),
         eps,
         num_heads,
@@ -90,11 +285,10 @@ pub fn head_rmsnorm_gate(
 }
 
 
+
 #[cube(launch)]
 fn rda_prep_step_kernel(
-    q_in: &Tensor<f32>,               // [proj_size]
-    k_in: &Tensor<f32>,               // [proj_size]
-    v_in: &Tensor<f32>,               // [proj_size]
+    qkvg: &Tensor<f32>,               // [4 * proj_size]
     w_q: &Tensor<f32>,                // [proj_size, K]
     w_k: &Tensor<f32>,                // [proj_size, K]
     w_v: &Tensor<f32>,                // [proj_size, K]
@@ -111,21 +305,21 @@ fn rda_prep_step_kernel(
     log_alpha_out: &mut Tensor<f32>,  // [1, 1, num_heads, head_dim]
     beta_out: &mut Tensor<f32>,       // [1, 1, num_heads]
     q_scale: f32,
-    gate_lower_bound: f32,            // < 0.0 means None (use softplus)
+    gate_lower_bound: f32,            // <= 0.0 means Some(bound), > 0.0 means None
     #[comptime] num_heads: usize,
     #[comptime] head_dim: usize,
     #[comptime] kernel_size: usize,
 ) {
-    // 1 workgroup per head (`CubeCount::Static(num_heads, 1, 1)`), 256 threads
     let h = usize::cast_from(CUBE_POS_X);
     let tid = usize::cast_from(UNIT_POS);
     let zero = 0usize;
     let proj_size = num_heads * head_dim;
     let hist_len = kernel_size - 1;
+    let cs_s1 = conv_state.stride(1);
+    let cs_s2 = conv_state.stride(2);
 
     let mut smem = Shared::<[f32]>::new_slice(512usize);
 
-    // 1. Conv1d + SiLU + conv_state shift for each channel `d` in head `h`
     let mut q_sq = 0.0f32;
     let mut k_sq = 0.0f32;
 
@@ -133,9 +327,6 @@ fn rda_prep_step_kernel(
     while d < head_dim {
         let ch = h * head_dim + d;
         let w_off = ch * kernel_size;
-
-               let cs_s1 = conv_state.stride(1);
-        let cs_s2 = conv_state.stride(2);
 
         // Q conv + silu
         let ch_q = ch;
@@ -148,7 +339,7 @@ fn rda_prep_step_kernel(
                 next_conv[st_q + t] = conv_state[ch_q * cs_s1 + (t + 1) * cs_s2];
             }
         }
-        let xq = q_in[ch];
+        let xq = qkvg[ch];
         if hist_len > 0 {
             next_conv[st_q + hist_len - 1] = xq;
         }
@@ -166,7 +357,7 @@ fn rda_prep_step_kernel(
                 next_conv[st_k + t] = conv_state[ch_k * cs_s1 + (t + 1) * cs_s2];
             }
         }
-        let xk = k_in[ch];
+        let xk = qkvg[proj_size + ch];
         if hist_len > 0 {
             next_conv[st_k + hist_len - 1] = xk;
         }
@@ -184,13 +375,12 @@ fn rda_prep_step_kernel(
                 next_conv[st_v + t] = conv_state[ch_v * cs_s1 + (t + 1) * cs_s2];
             }
         }
-        let xv = v_in[ch];
+        let xv = qkvg[2 * proj_size + ch];
         if hist_len > 0 {
             next_conv[st_v + hist_len - 1] = xv;
         }
         acc_v += xv * w_v[w_off + hist_len];
         let sv_val = acc_v / (1.0f32 + f32::exp(-acc_v));
-
 
         q_out[ch] = sq_val;
         k_out[ch] = sk_val;
@@ -217,14 +407,11 @@ fn rda_prep_step_kernel(
 
     let inv_q = (1.0f32 / f32::sqrt(smem[zero] + 1e-6f32)) * q_scale;
     let inv_k = 1.0f32 / f32::sqrt(smem[256 + zero] + 1e-6f32);
-
     sync_cube();
 
-    // 2. Per-head gates (`beta`, `v_scale`, `log_alpha`) + write normalized `q_out`, `k_out`, `v_out`
     let b_raw = beta_raw[h];
     let b_plus_d = b_raw + rda_delta[h];
     let beta_val = 1.0f32 / (1.0f32 + f32::exp(-b_raw));
-    // log_sigmoid(x) = -softplus(-x) = -ln(1 + exp(-x))
     let ls_b = -f32::ln(1.0f32 + f32::exp(-b_raw));
     let ls_bd = -f32::ln(1.0f32 + f32::exp(-b_plus_d));
     let v_ratio = f32::exp(ls_b - ls_bd);
@@ -241,7 +428,7 @@ fn rda_prep_step_kernel(
         k_out[ch] = k_out[ch] * inv_k;
         v_out[ch] = v_out[ch] * v_ratio;
 
-             let scaled = a_exp * (decay_raw[ch] + dt_bias[ch]);
+        let scaled = a_exp * (decay_raw[ch] + dt_bias[ch]);
         let la = if gate_lower_bound <= 0.0f32 {
             gate_lower_bound * (1.0f32 / (1.0f32 + f32::exp(-scaled)))
         } else {
@@ -250,22 +437,23 @@ fn rda_prep_step_kernel(
         log_alpha_out[ch] = la;
         d2 += 256;
     }
-
 }
 
 #[cube(launch)]
 fn head_rmsnorm_gate_kernel(
     x: &Tensor<f32>,           // [num_heads, head_dim]
-    gate: &Tensor<f32>,        // [num_heads, head_dim]
+    qkvg: &Tensor<f32>,        // [4 * proj_size] (gate starts at 3 * proj_size)
     norm_weight: &Tensor<f32>, // [head_dim]
     out: &mut Tensor<f32>,     // [1, 1, num_heads * head_dim]
     eps: f32,
+    #[comptime] num_heads: usize,
     #[comptime] head_dim: usize,
 ) {
     let h = usize::cast_from(CUBE_POS_X);
     let tid = usize::cast_from(UNIT_POS);
     let zero = 0usize;
     let base = h * head_dim;
+    let gate_offset = 3 * num_heads * head_dim;
 
     let mut smem = Shared::<[f32]>::new_slice(256usize);
     let mut sq = 0.0f32;
@@ -292,7 +480,7 @@ fn head_rmsnorm_gate_kernel(
     let mut d2 = tid;
     while d2 < head_dim {
         let ch = base + d2;
-        let g = gate[ch];
+        let g = qkvg[gate_offset + ch];
         let sig_g = 1.0f32 / (1.0f32 + f32::exp(-g));
         out[ch] = x[ch] * inv_rms * norm_weight[d2] * sig_g;
         d2 += 256;
@@ -377,36 +565,63 @@ fn ple_gate_up_kernel(
 
 
 #[cube(launch)]
-fn ple_gate_down_norm_add_kernel(
-    stream: &Tensor<f32>,      // [n, C]
-    gated: &Tensor<f32>,       // [W]
-    proj_w: &Tensor<f32>,      // [C, W]
-    norm_weight: &Tensor<f32>, // [C]
+fn ple_gate_down_proj_kernel(
+    gated: &Tensor<f32>,         // [W]
+    proj_w: &Tensor<f32>,        // [C, W]
+    proj_out: &mut Tensor<f32>,  // [C]
+    #[comptime] width: usize,
+) {
+    // 1 workgroup per output channel `c` (`CubeCount::Static(dim, 1, 1)`), 100% coalesced!
+    let c = usize::cast_from(CUBE_POS_X);
+    let tid = usize::cast_from(UNIT_POS);
+    let zero = 0usize;
+    let row_offset = c * width;
+
+    let mut smem = Shared::<[f32]>::new_slice(256usize);
+    let mut partial = 0.0f32;
+    let mut w = tid;
+    while w < width {
+        partial += proj_w[row_offset + w] * gated[w];
+        w += 256;
+    }
+    smem[tid] = partial;
+    sync_cube();
+
+    let mut stride = 128usize;
+    while stride > 0 {
+        if tid < stride {
+            smem[tid] = smem[tid] + smem[tid + stride];
+        }
+        sync_cube();
+        stride = stride / 2;
+    }
+
+    if tid == 0 {
+        proj_out[c] = smem[zero];
+    }
+}
+
+#[cube(launch)]
+fn ple_gate_norm_add_kernel(
+    stream: &Tensor<f32>,         // [n, C]
+    proj: &Tensor<f32>,           // [C]
+    norm_weight: &Tensor<f32>,    // [C]
     out_stream: &mut Tensor<f32>, // [1, 1, n, C]
     norm_eps: f32,
     #[comptime] n: usize,
     #[comptime] dim: usize,
-    #[comptime] width: usize,
 ) {
-    // Single workgroup of 256 threads loops over `c = tid, tid + 256, ... < dim`
     let tid = usize::cast_from(UNIT_POS);
     let zero = 0usize;
     let mut smem = Shared::<[f32]>::new_slice(256usize);
 
-    // 1. Compute proj[c] = dot(proj_w[c, 0..W], gated[0..W]) and accumulate sum(proj[c]^2)
     let mut sq_sum = 0.0f32;
     let mut c = tid;
     while c < dim {
-        let row_offset = c * width;
-        let mut acc = 0.0f32;
-        for w in 0..width {
-            acc += proj_w[row_offset + w] * gated[w];
-        }
-        out_stream[c] = acc; // temporarily stash proj[c] in first stream slice
-        sq_sum += acc * acc;
+        let v = proj[c];
+        sq_sum += v * v;
         c += 256;
     }
-
     smem[tid] = sq_sum;
     sync_cube();
 
@@ -421,16 +636,16 @@ fn ple_gate_down_norm_add_kernel(
     let inv_rms = 1.0f32 / f32::sqrt(smem[zero] / f32::cast_from(dim) + norm_eps);
     sync_cube();
 
-    // 2. Apply RMSNorm and add delta to all `n` streams
     let mut c2 = tid;
     while c2 < dim {
-        let delta = out_stream[c2] * inv_rms * norm_weight[c2];
+        let delta = proj[c2] * inv_rms * norm_weight[c2];
         for s in 0..n {
             out_stream[s * dim + c2] = stream[s * dim + c2] + delta;
         }
         c2 += 256;
     }
 }
+
 
 
 #[allow(clippy::too_many_arguments)]
@@ -516,11 +731,65 @@ pub fn mhc_mix(
 
 
 #[cube(launch)]
-fn mhc_route_and_agg_f32_kernel(
+fn mhc_dots_kernel(
+    stream: &Tensor<f32>,    // [n * C]
+    phi_pre: &Tensor<f32>,   // [n, n * C]
+    phi_post: &Tensor<f32>,  // [n, n * C]
+    phi_z: &Tensor<f32>,     // [(n-1)^2, n * C]
+    dots_out: &mut Tensor<f32>, // [2 * n + (n-1)^2]
+    #[comptime] n: usize,
+    #[comptime] dim: usize,
+) {
+    // 17 workgroups in parallel (`CubeCount::Static(total_rows, 1, 1)`), 256 threads each
+    let r = usize::cast_from(CUBE_POS_X);
+    let tid = usize::cast_from(UNIT_POS);
+    let zero = 0usize;
+    let total_in = n * dim;
+
+    let mut smem = Shared::<[f32]>::new_slice(256usize);
+    let mut p_dot = 0.0f32;
+    let mut i = tid;
+    if r < n {
+        let base = r * total_in;
+        while i < total_in {
+            p_dot += phi_pre[base + i] * stream[i];
+            i += 256;
+        }
+    } else if r < 2 * n {
+        let base = (r - n) * total_in;
+        while i < total_in {
+            p_dot += phi_post[base + i] * stream[i];
+            i += 256;
+        }
+    } else {
+        let base = (r - 2 * n) * total_in;
+        while i < total_in {
+            p_dot += phi_z[base + i] * stream[i];
+            i += 256;
+        }
+    }
+
+    smem[tid] = p_dot;
+    sync_cube();
+
+    let mut stride = 128usize;
+    while stride > 0 {
+        if tid < stride {
+            smem[tid] = smem[tid] + smem[tid + stride];
+        }
+        sync_cube();
+        stride = stride / 2;
+    }
+
+    if tid == 0 {
+        dots_out[r] = smem[zero];
+    }
+}
+
+#[cube(launch)]
+fn mhc_route_agg_norm_kernel(
     stream: &Tensor<f32>,            // [n * C]
-    phi_pre: &Tensor<f32>,           // [n, n * C]
-    phi_post: &Tensor<f32>,          // [n, n * C]
-    phi_z: &Tensor<f32>,             // [(n-1)^2, n * C]
+    dots: &Tensor<f32>,              // [2 * n + (n-1)^2]
     alpha_pre: &Tensor<f32>,         //
     alpha_post: &Tensor<f32>,        //
     alpha_z: &Tensor<f32>,           //
@@ -540,26 +809,21 @@ fn mhc_route_and_agg_f32_kernel(
     #[comptime] n: usize,
     #[comptime] dim: usize,
 ) {
-    // 288 threads = 18 sub-groups of 16 lanes (covers all 17 rows in parallel!)
     let tid = usize::cast_from(UNIT_POS);
     let zero = 0usize;
     let total_in = n * dim;
     let n_minus_1 = n - 1;
     let n_mix = n_minus_1 * n_minus_1;
-    let total_rows = 2 * n + n_mix; // 17 when n = 4
 
-    // smem[0..288]: reduction scratch; smem[288..320]: reduced row dots; smem[320..336]: h_pre
-    let mut smem = Shared::<[f32]>::new_slice(352usize);
+    let mut smem = Shared::<[f32]>::new_slice(272usize);
 
-    // 1. Parallel sum-of-squares over stream[0..total_in] (first 256 threads)
+    // 1. Parallel sum-of-squares over stream[0..total_in]
     let mut partial_sq = 0.0f32;
-    if tid < 256 {
-        let mut idx = tid;
-        while idx < total_in {
-            let v = stream[idx];
-            partial_sq += v * v;
-            idx += 256;
-        }
+    let mut idx = tid;
+    while idx < total_in {
+        let v = stream[idx];
+        partial_sq += v * v;
+        idx += 256;
     }
     smem[tid] = partial_sq;
     sync_cube();
@@ -575,65 +839,21 @@ fn mhc_route_and_agg_f32_kernel(
     let inv = 1.0f32 / f32::sqrt(smem[zero] / f32::cast_from(total_in) + eps);
     sync_cube();
 
-    // 2. All 17 rows compute their dot products simultaneously (16 lanes per row!)
-    let row_id = tid / 16;
-    let lane = tid % 16;
-    let mut p_dot = 0.0f32;
-    if row_id < total_rows {
-        let mut i = lane;
-        if row_id < n {
-            let base = row_id * total_in;
-            while i < total_in {
-                p_dot += phi_pre[base + i] * stream[i];
-                i += 16;
-            }
-        } else if row_id < 2 * n {
-            let base = (row_id - n) * total_in;
-            while i < total_in {
-                p_dot += phi_post[base + i] * stream[i];
-                i += 16;
-            }
-        } else {
-            let base = (row_id - 2 * n) * total_in;
-            while i < total_in {
-                p_dot += phi_z[base + i] * stream[i];
-                i += 16;
-            }
-        }
-    }
-    smem[tid] = p_dot;
-    sync_cube();
-
-    // Reduce each 16-lane sub-group in 4 barriers (instead of 153!)
-    let mut s = 8usize;
-    while s > 0 {
-        if lane < s {
-            smem[tid] = smem[tid] + smem[tid + s];
-        }
-        sync_cube();
-        s = s / 2;
-    }
-
-    if lane == 0 && row_id < total_rows {
-        smem[288 + row_id] = smem[tid];
-    }
-    sync_cube();
-
-    // 3. Thread 0 computes h_pre, h_post, and closed-form h_res
+    // 2. Thread 0 computes h_pre, h_post, and closed-form h_res
     if tid == 0 {
         let a_pre = alpha_pre[zero];
         let a_post = alpha_post[zero];
         let a_z = alpha_z[zero];
         for i in 0..n {
-            let z = smem[288 + i] * inv * a_pre + b_pre[i];
-            smem[320 + i] = 1.0f32 / (1.0f32 + f32::exp(-z));
+            let z = dots[i] * inv * a_pre + b_pre[i];
+            smem[256 + i] = 1.0f32 / (1.0f32 + f32::exp(-z));
         }
         for i in 0..n {
-            let z = smem[288 + n + i] * inv * a_post + b_post[i];
+            let z = dots[n + i] * inv * a_post + b_post[i];
             h_post_out[i] = (1.0f32 / (1.0f32 + f32::exp(-z))) * post_factor;
         }
         for r in 0..n_mix {
-            smem[r] = smem[288 + 2 * n + r] * inv * a_z + b_z[r];
+            smem[r] = dots[2 * n + r] * inv * a_z + b_z[r];
         }
 
         let mut max_neg_ratio = 0.0f32;
@@ -671,19 +891,17 @@ fn mhc_route_and_agg_f32_kernel(
     }
     sync_cube();
 
-    // 4. Fused aggregate + RMSNorm across `dim` channels (first 256 threads)
+    // 3. Fused aggregate + RMSNorm across `dim` channels
     let mut agg_sq = 0.0f32;
-    if tid < 256 {
-        let mut c = tid;
-        while c < dim {
-            let mut acc = 0.0f32;
-            for s in 0..n {
-                acc += smem[320 + s] * stream[s * dim + c];
-            }
-            branch_in_out[c] = acc;
-            agg_sq += acc * acc;
-            c += 256;
+    let mut c = tid;
+    while c < dim {
+        let mut acc = 0.0f32;
+        for s in 0..n {
+            acc += smem[256 + s] * stream[s * dim + c];
         }
+        branch_in_out[c] = acc;
+        agg_sq += acc * acc;
+        c += 256;
     }
     smem[tid] = agg_sq;
     sync_cube();
@@ -699,12 +917,10 @@ fn mhc_route_and_agg_f32_kernel(
     let inv_rms = 1.0f32 / f32::sqrt(smem[zero] / f32::cast_from(dim) + norm_eps);
     sync_cube();
 
-    if tid < 256 {
-        let mut c = tid;
-        while c < dim {
-            branch_in_out[c] = branch_in_out[c] * inv_rms * norm_weight[c];
-            c += 256;
-        }
+    let mut c2 = tid;
+    while c2 < dim {
+        branch_in_out[c2] = branch_in_out[c2] * inv_rms * norm_weight[c2];
+        c2 += 256;
     }
 }
 
@@ -1455,9 +1671,40 @@ fn argmax_final(
 #[backend_extension(Cube, Fusion)]
 pub trait CustomKernels: Backend {
         #[fusion(meta=|
-        _q_in: &TensorSpec,
-        _k_in: &TensorSpec,
-        _v_in: &TensorSpec,
+        _hidden_states: &TensorSpec,
+        w0: &TensorSpec,
+        _w1: &TensorSpec,
+        _w2: &TensorSpec,
+        _w3: &TensorSpec,
+    | {
+        let [_in_dim, out_dim] = w0.shape.dims::<2>();
+        TensorSpec::new(Shape::from([4 * out_dim]), DType::F32)
+    })]
+    fn q8_gemv_4way(
+        hidden_states: FloatTensor<Self>,
+        w0: QuantizedTensor<Self>,
+        w1: QuantizedTensor<Self>,
+        w2: QuantizedTensor<Self>,
+        w3: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self>;
+
+    #[fusion(meta=|
+        _hidden_states: &TensorSpec,
+        w0: &TensorSpec,
+        _w1: &TensorSpec,
+    | {
+        let [_in_dim, out_dim] = w0.shape.dims::<2>();
+        TensorSpec::new(Shape::from([1, 1, out_dim]), DType::F32)
+    })]
+    fn q8_gemv_2way_swiglu(
+        hidden_states: FloatTensor<Self>,
+        w0: QuantizedTensor<Self>,
+        w1: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self>;
+
+
+         #[fusion(meta=|
+        _qkvg: &TensorSpec,
         _w_q: &TensorSpec,
         _w_k: &TensorSpec,
         _w_v: &TensorSpec,
@@ -1485,9 +1732,7 @@ pub trait CustomKernels: Backend {
     })]
     #[allow(clippy::too_many_arguments)]
     fn rda_prep_step(
-        q_in: FloatTensor<Self>,
-        k_in: FloatTensor<Self>,
-        v_in: FloatTensor<Self>,
+        qkvg: FloatTensor<Self>,
         w_q: FloatTensor<Self>,
         w_k: FloatTensor<Self>,
         w_v: FloatTensor<Self>,
@@ -1513,7 +1758,7 @@ pub trait CustomKernels: Backend {
 
     #[fusion(meta=|
         _x: &TensorSpec,
-        _gate: &TensorSpec,
+        _qkvg: &TensorSpec,
         _norm_weight: &TensorSpec,
         _eps: &f32,
         num_heads: &usize,
@@ -1523,7 +1768,7 @@ pub trait CustomKernels: Backend {
     })]
     fn head_rmsnorm_gate(
         x: FloatTensor<Self>,
-        gate: FloatTensor<Self>,
+        qkvg: FloatTensor<Self>,
         norm_weight: FloatTensor<Self>,
         eps: f32,
         num_heads: usize,
@@ -1781,11 +2026,113 @@ pub trait CustomKernels: Backend {
 }
 
 impl CustomKernels for CubeBackend {
-        #[allow(clippy::too_many_arguments)]
+           fn q8_gemv_4way(
+        hidden_states: FloatTensor<Self>,
+        w0: QuantizedTensor<Self>,
+        w1: QuantizedTensor<Self>,
+        w2: QuantizedTensor<Self>,
+        w3: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let [in_dim, out_dim] = w0.shape().dims::<2>();
+        let (v0, s0) = w0.quantized_handles().expect("w0 must be QFloat");
+        let (v1, s1) = w1.quantized_handles().expect("w1 must be QFloat");
+        let (v2, s2) = w2.quantized_handles().expect("w2 must be QFloat");
+        let (v3, s3) = w3.quantized_handles().expect("w3 must be QFloat");
+
+        let client = hidden_states.client.clone();
+        let device = hidden_states.device.clone();
+
+        let total_out = 4 * out_dim;
+        let num_splits = (25_000 / total_out).clamp(1, (in_dim / 80).max(1));
+        let partial = Self::float_empty(Shape::from([num_splits, total_out]), &device, FloatDType::F32);
+        let out = Self::float_empty(Shape::from([total_out]), &device, FloatDType::F32);
+
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static((total_out as u32).div_ceil(256), num_splits as u32, 1);
+
+        q8_gemv_4way_partial_sum_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            hidden_states.into_tensor_arg(),
+            v0.into_tensor_arg(),
+            s0.into_tensor_arg(),
+            v1.into_tensor_arg(),
+            s1.into_tensor_arg(),
+            v2.into_tensor_arg(),
+            s2.into_tensor_arg(),
+            v3.into_tensor_arg(),
+            s3.into_tensor_arg(),
+            partial.clone().into_tensor_arg(),
+            in_dim,
+            out_dim,
+            num_splits,
+        );
+
+        q8_gemv_sum_reduction_kernel::launch(
+            &client,
+            CubeCount::Static((total_out as u32).div_ceil(256), 1, 1),
+            cube_dim,
+            partial.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            total_out,
+            num_splits,
+        );
+
+        out
+    }
+
+    fn q8_gemv_2way_swiglu(
+        hidden_states: FloatTensor<Self>,
+        w0: QuantizedTensor<Self>,
+        w1: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let [in_dim, out_dim] = w0.shape().dims::<2>();
+        let (v0, s0) = w0.quantized_handles().expect("w0 must be QFloat");
+        let (v1, s1) = w1.quantized_handles().expect("w1 must be QFloat");
+
+        let client = hidden_states.client.clone();
+        let device = hidden_states.device.clone();
+
+        let total_out = 2 * out_dim;
+        let num_splits = (25_000 / total_out).clamp(1, (in_dim / 80).max(1));
+        let partial = Self::float_empty(Shape::from([num_splits, total_out]), &device, FloatDType::F32);
+        let out = Self::float_empty(Shape::from([1, 1, out_dim]), &device, FloatDType::F32);
+
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static((total_out as u32).div_ceil(256), num_splits as u32, 1);
+
+        q8_gemv_2way_partial_sum_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            hidden_states.into_tensor_arg(),
+            v0.into_tensor_arg(),
+            s0.into_tensor_arg(),
+            v1.into_tensor_arg(),
+            s1.into_tensor_arg(),
+            partial.clone().into_tensor_arg(),
+            in_dim,
+            out_dim,
+            num_splits,
+        );
+
+        q8_swiglu_reduction_kernel::launch(
+            &client,
+            CubeCount::Static((out_dim as u32).div_ceil(256), 1, 1),
+            cube_dim,
+            partial.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            out_dim,
+            num_splits,
+        );
+
+        out
+    }
+
+           #[allow(clippy::too_many_arguments)]
     fn rda_prep_step(
-        q_in: FloatTensor<Self>,
-        k_in: FloatTensor<Self>,
-        v_in: FloatTensor<Self>,
+        qkvg: FloatTensor<Self>,
         w_q: FloatTensor<Self>,
         w_k: FloatTensor<Self>,
         w_v: FloatTensor<Self>,
@@ -1808,8 +2155,8 @@ impl CustomKernels for CubeBackend {
         FloatTensor<Self>,
         FloatTensor<Self>,
     ) {
-        let client = q_in.client.clone();
-        let device = q_in.device.clone();
+        let client = qkvg.client.clone();
+        let device = qkvg.device.clone();
 
         let shape4 = Shape::from([1, 1, num_heads, head_dim]);
         let q_out = Self::float_empty(shape4.clone(), &device, FloatDType::F32);
@@ -1823,9 +2170,7 @@ impl CustomKernels for CubeBackend {
             &client,
             CubeCount::Static(num_heads as u32, 1, 1),
             CubeDim::new_3d(256, 1, 1),
-            q_in.into_tensor_arg(),
-            k_in.into_tensor_arg(),
-            v_in.into_tensor_arg(),
+            qkvg.into_tensor_arg(),
             w_q.into_tensor_arg(),
             w_k.into_tensor_arg(),
             w_v.into_tensor_arg(),
@@ -1853,7 +2198,7 @@ impl CustomKernels for CubeBackend {
 
     fn head_rmsnorm_gate(
         x: FloatTensor<Self>,
-        gate: FloatTensor<Self>,
+        qkvg: FloatTensor<Self>,
         norm_weight: FloatTensor<Self>,
         eps: f32,
         num_heads: usize,
@@ -1873,10 +2218,11 @@ impl CustomKernels for CubeBackend {
             CubeCount::Static(num_heads as u32, 1, 1),
             CubeDim::new_3d(256, 1, 1),
             x.into_tensor_arg(),
-            gate.into_tensor_arg(),
+            qkvg.into_tensor_arg(),
             norm_weight.into_tensor_arg(),
             out.clone().into_tensor_arg(),
             eps,
+            num_heads,
             head_dim,
         );
 
@@ -1884,7 +2230,8 @@ impl CustomKernels for CubeBackend {
     }
 
 
-    #[allow(clippy::too_many_arguments)]
+
+        #[allow(clippy::too_many_arguments)]
     fn ple_gate_fused(
         stream: FloatTensor<Self>,
         gate_w: FloatTensor<Self>,
@@ -1900,11 +2247,12 @@ impl CustomKernels for CubeBackend {
         let device = stream.device.clone();
 
         let gated_buf = Self::float_empty(Shape::from([width]), &device, FloatDType::F32);
+        let proj_buf = Self::float_empty(Shape::from([dim]), &device, FloatDType::F32);
         let out_stream = Self::float_empty(stream.shape(), &device, FloatDType::F32);
 
         ple_gate_up_kernel::launch(
             &client,
-            CubeCount::Static(width as u32, 1, 1), //CubeCount::Static(1, 1, 1),
+            CubeCount::Static(width as u32, 1, 1),
             CubeDim::new_3d(256, 1, 1),
             stream.clone().into_tensor_arg(),
             gate_w.into_tensor_arg(),
@@ -1912,28 +2260,36 @@ impl CustomKernels for CubeBackend {
             gated_buf.clone().into_tensor_arg(),
             n,
             dim,
-            //width,
         );
 
-        ple_gate_down_norm_add_kernel::launch(
+        ple_gate_down_proj_kernel::launch(
+            &client,
+            CubeCount::Static(dim as u32, 1, 1),
+            CubeDim::new_3d(256, 1, 1),
+            gated_buf.into_tensor_arg(),
+            proj_w.into_tensor_arg(),
+            proj_buf.clone().into_tensor_arg(),
+            width,
+        );
+
+        ple_gate_norm_add_kernel::launch(
             &client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_3d(256, 1, 1),
             stream.into_tensor_arg(),
-            gated_buf.into_tensor_arg(),
-            proj_w.into_tensor_arg(),
+            proj_buf.into_tensor_arg(),
             norm_weight.into_tensor_arg(),
             out_stream.clone().into_tensor_arg(),
             norm_eps,
             n,
             dim,
-            width,
         );
 
         out_stream
     }
 
-    #[allow(clippy::too_many_arguments)]
+
+       #[allow(clippy::too_many_arguments)]
     fn mhc_route_and_agg_f32(
         stream: FloatTensor<Self>,
         phi_pre: FloatTensor<Self>,
@@ -1958,18 +2314,31 @@ impl CustomKernels for CubeBackend {
         let client = stream.client.clone();
         let device = stream.device.clone();
 
+        let total_rows = 2 * n + (n - 1) * (n - 1);
+        let dots_buf = Self::float_empty(Shape::from([total_rows]), &device, FloatDType::F32);
         let branch_in_out = Self::float_empty(Shape::from([1, 1, dim]), &device, FloatDType::F32);
         let h_post_out = Self::float_empty(Shape::from([1, n]), &device, FloatDType::F32);
         let h_res_out = Self::float_empty(Shape::from([1, n, n]), &device, FloatDType::F32);
 
-        mhc_route_and_agg_f32_kernel::launch(
+        mhc_dots_kernel::launch(
             &client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_3d(288, 1, 1),
-            stream.into_tensor_arg(),
+            CubeCount::Static(total_rows as u32, 1, 1),
+            CubeDim::new_3d(256, 1, 1),
+            stream.clone().into_tensor_arg(),
             phi_pre.into_tensor_arg(),
             phi_post.into_tensor_arg(),
             phi_z.into_tensor_arg(),
+            dots_buf.clone().into_tensor_arg(),
+            n,
+            dim,
+        );
+
+        mhc_route_agg_norm_kernel::launch(
+            &client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_3d(256, 1, 1),
+            stream.into_tensor_arg(),
+            dots_buf.into_tensor_arg(),
             alpha_pre.into_tensor_arg(),
             alpha_post.into_tensor_arg(),
             alpha_z.into_tensor_arg(),
