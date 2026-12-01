@@ -10,6 +10,53 @@ use burn::{
 };
 use cubecl::prelude::*;
 
+#[cube(launch)]
+fn q8_gemv_single_pass_kernel(
+    hidden_states: &Tensor<f32>, // [in_dim]
+    weights: &Tensor<u32>,       // [in_dim, out_dim / 4]
+    scales: &Tensor<f32>,        // [in_dim, out_dim / 64]
+    output: &mut Tensor<f32>,    // [out_dim]
+    #[comptime] in_dim: usize,
+    #[comptime] out_dim: usize,
+) {
+    let lx = usize::cast_from(UNIT_POS_X); // 0..32 (coalesced across out_dim)
+    let ly = usize::cast_from(UNIT_POS_Y); // 0..8  (reduces along in_dim)
+    let pos = usize::cast_from(CUBE_POS_X) * 32 + lx;
+
+    let mut smem = Shared::<[f32]>::new_slice(256usize); // 8 x 32
+
+    let mut acc = 0.0f32;
+    if pos < out_dim {
+        let words_per_row = out_dim / 4;
+        let num_scales = out_dim / 64;
+        let shift = (u32::cast_from(pos) % 4) * 8u32;
+        let col = pos / 4;
+        let scale_col = pos / 64;
+
+        let mut i = ly;
+        while i < in_dim {
+            let word = weights[words_per_row * i + col];
+            let raw = (word >> shift) & 255u32;
+            let signed = i32::cast_from(raw) - i32::cast_from(raw >= 128u32) * 256;
+            acc += f32::cast_from(signed) * hidden_states[i] * scales[i * num_scales + scale_col];
+            i += 8;
+        }
+    }
+
+    smem[ly * 32 + lx] = acc;
+    sync_cube();
+
+    if ly == 0 && pos < out_dim {
+        let mut sum = 0.0f32;
+        #[unroll]
+        for r in 0..8usize {
+            sum += smem[r * 32 + lx];
+        }
+        output[pos] = sum;
+    }
+}
+
+
 // Public wrappers in `src/kernels.rs`:
 #[allow(clippy::too_many_arguments)]
 pub fn mla_dual_rmsnorm(
@@ -3135,7 +3182,7 @@ let out = Self::float_empty(stream.shape(), &device, FloatDType::F32);
         output
     }
 
-    fn q8_gemv_partial_sum(
+        fn q8_gemv_partial_sum(
         hidden_states: FloatTensor<Self>,
         weights: QuantizedTensor<Self>,
     ) -> FloatTensor<Self> {
@@ -3144,40 +3191,23 @@ let out = Self::float_empty(stream.shape(), &device, FloatDType::F32);
         let device = values.device.clone();
 
         let [in_dim, out_dim] = weights.shape().dims::<2>();
-        let num_splits = (25_000 / out_dim).clamp(1, (in_dim / 80).max(1));
-        // Partial sum output
-        let output =
-            Self::float_empty(Shape::from([num_splits, out_dim]), &device, FloatDType::F32);
-        let cube_dim = CubeDim::new_3d(256, 1, 1);
-        let cube_count =
-            CubeCount::Static((out_dim as u32).div_ceil(cube_dim.x), num_splits as u32, 1);
+        let out = Self::float_empty(Shape::from([out_dim]), &device, FloatDType::F32);
 
-        q8_gemv_partial_sum_kernel::launch(
+        q8_gemv_single_pass_kernel::launch(
             &client,
-            cube_count,
-            cube_dim,
+            CubeCount::Static((out_dim as u32).div_ceil(32), 1, 1),
+            CubeDim::new_3d(32, 8, 1),
             hidden_states.into_tensor_arg(),
             values.into_tensor_arg(),
             scales.into_tensor_arg(),
-            output.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
             in_dim,
             out_dim,
-            num_splits,
         );
-        let reduced = Self::float_empty(Shape::from([out_dim]), &device, FloatDType::F32);
-        let reduce_count = CubeCount::Static((out_dim as u32).div_ceil(cube_dim.x), 1, 1);
 
-        q8_gemv_sum_reduction_kernel::launch(
-            &client,
-            reduce_count,
-            cube_dim,
-            output.into_tensor_arg(),
-            reduced.clone().into_tensor_arg(),
-            out_dim,
-            num_splits,
-        );
-        reduced
+        out
     }
+
 
     fn gate_proj(
         hidden_states: FloatTensor<Self>,
