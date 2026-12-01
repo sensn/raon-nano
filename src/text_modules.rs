@@ -457,10 +457,11 @@ pub struct RaonMHC {
 }
 
 impl RaonMHC {
-    /// Fused route + aggregate for decode (`B = 1, T = 1`).
+    /// Fused route + aggregate + RMSNorm for decode (`B = 1, T = 1`).
     pub fn route_and_aggregate(
         &self,
         stream: Tensor<4>,
+        norm: &RMSNorm,
     ) -> (Tensor<3>, Tensor<2>, Tensor<3>) {
         let [batch_size, seq_len, num_streams, hidden] = stream.dims();
         if batch_size == 1 && seq_len == 1 {
@@ -478,21 +479,24 @@ impl RaonMHC {
                 self.res.eta.val(),
                 self.helmert.clone(),
                 self.chart_base.clone(),
+                norm.weight.val(),
                 num_streams,
                 hidden,
                 self.eps,
                 self.post_factor,
+                norm.eps as f32,
             );
         }
 
         let (h_pre, h_post, h_res) = self.forward(stream.clone());
-        let branch_in = RaonMHC::aggregate(
+        let agg = RaonMHC::aggregate(
             stream.reshape([batch_size * seq_len, num_streams, hidden]),
             h_pre,
         )
         .reshape([batch_size, seq_len, hidden]);
-        (branch_in, h_post, h_res)
+        (norm.forward(agg), h_post, h_res)
     }
+
 
     /// ``[N, n, C]`` fp32 streams -> ``[N, C]`` branch input.
     pub fn aggregate(stream_f32: Tensor<3>, h_pre: Tensor<2>) -> Tensor<2> {
@@ -765,73 +769,106 @@ impl RaonRDA {
         );
 
         let conv_state = cache.as_ref().and_then(|c| c.conv_states[self.layer_idx].clone());
-
-        // Raw q|k|v window state: [B, 3 * proj_size, K - 1]
-        let (q_hist, k_hist, v_hist) = match conv_state.clone() {
-            Some(state) => {
-                let p = self.proj_size;
-                let q_hist = state.clone().slice(s![.., 0..p as i64, ..]);
-                let k_hist = state.clone().slice(s![.., p as i64..(2 * p) as i64, ..]);
-                let v_hist = state.slice(s![.., (2 * p) as i64..(3 * p) as i64, ..]);
-                (Some(q_hist), Some(k_hist), Some(v_hist))
-            }
-            None => (None, None, None),
-        };
-
-        let (q, q_hist) = self.q_conv1d.forward(q, q_hist);
-        let (k, k_hist) = self.k_conv1d.forward(k, k_hist);
-        let (v, v_hist) = self.v_conv1d.forward(v, v_hist);
-
-        if let Some(c) = cache.as_mut() {
-            let window = Tensor::cat(vec![q_hist, k_hist, v_hist], 1);
-            c.conv_states[self.layer_idx] = Some(window);
-        }
-
-        let q = q.reshape([batch_size, seq_len, self.num_heads, self.head_dim]);
-        let k = k.reshape([batch_size, seq_len, self.num_heads, self.head_dim]);
-        let v = v.reshape([batch_size, seq_len, self.num_heads, self.head_dim]);
-
-        // _prepare_after_conv: l2-normalise q/k in fp32 (eps 1e-6), scale q by head_dim^-0.5.
-        let q = l2norm(q, 1e-6) * (self.head_dim as f32).powf(-0.5);
-        let k = l2norm(k, 1e-6);
-
-        // Log decay (per-channel scale + bias, then the bounded gate): fp32.
-        let decay = decay_raw.reshape([batch_size, seq_len, self.num_heads, self.head_dim]);
-        let dt_bias = self.dt_bias.val().reshape([1, 1, self.num_heads, self.head_dim]);
-        let a_log = self.a_log.val().reshape([1, 1, self.num_heads, 1]);
-        let scaled = a_log.exp() * (decay + dt_bias);
-        let log_alpha = match self.gate_lower_bound {
-            None => softplus(scaled),
-            Some(bound) => bound * sigmoid(scaled),
-        };
-
-        let beta = sigmoid(beta_raw.clone());
-
-        // RDA: write gate sigmoid(beta+delta), erase gate sigmoid(beta); realised as an fp32
-        // value scale.
-        let ratio = (log_sigmoid(beta_raw.clone()) - log_sigmoid(beta_raw + rda_delta)).exp();
-        let v = v * ratio.unsqueeze_dim::<4>(3);
-
         let has_state = conv_state.is_some();
         let recurrent_state = cache.as_ref().and_then(|c| c.recurrent_states[self.layer_idx].clone());
 
-        let (out, final_state) = if has_state && seq_len == 1 {
-            burn_recurrent_rda(q, k, v, log_alpha, beta, recurrent_state)
+        let gated = if batch_size == 1 && seq_len == 1 && has_state {
+            let (q, k, v, next_conv, log_alpha, beta) = kernels::rda_prep_step(
+                q,
+                k,
+                v,
+                self.q_conv1d.weight.val(),
+                self.k_conv1d.weight.val(),
+                self.v_conv1d.weight.val(),
+                conv_state.unwrap(),
+                decay_raw,
+                beta_raw,
+                rda_delta,
+                self.dt_bias.val(),
+                self.a_log.val(),
+                (self.head_dim as f32).powf(-0.5),
+                self.gate_lower_bound,
+                self.num_heads,
+                self.head_dim,
+                self.q_conv1d.kernel_size,
+            );
+            if let Some(c) = cache.as_mut() {
+                c.conv_states[self.layer_idx] = Some(next_conv);
+            }
+
+            let (out, final_state) = burn_recurrent_rda(q, k, v, log_alpha, beta, recurrent_state);
+            if let Some(c) = cache.as_mut() {
+                c.recurrent_states[self.layer_idx] = Some(final_state);
+            }
+
+            kernels::head_rmsnorm_gate(
+                out,
+                gate,
+                self.o_norm.weight.val(),
+                self.o_norm.eps as f32,
+                self.num_heads,
+                self.head_dim,
+            )
         } else {
-            burn_chunkwise_rda(q, k, v, log_alpha, beta, recurrent_state, RDA_CHUNK_SIZE)
+            // Raw q|k|v window state: [B, 3 * proj_size, K - 1]
+            let (q_hist, k_hist, v_hist) = match conv_state {
+                Some(state) => {
+                    let p = self.proj_size;
+                    let q_hist = state.clone().slice(s![.., 0..p as i64, ..]);
+                    let k_hist = state.clone().slice(s![.., p as i64..(2 * p) as i64, ..]);
+                    let v_hist = state.slice(s![.., (2 * p) as i64..(3 * p) as i64, ..]);
+                    (Some(q_hist), Some(k_hist), Some(v_hist))
+                }
+                None => (None, None, None),
+            };
+
+            let (q, q_hist) = self.q_conv1d.forward(q, q_hist);
+            let (k, k_hist) = self.k_conv1d.forward(k, k_hist);
+            let (v, v_hist) = self.v_conv1d.forward(v, v_hist);
+
+            if let Some(c) = cache.as_mut() {
+                let window = Tensor::cat(vec![q_hist, k_hist, v_hist], 1);
+                c.conv_states[self.layer_idx] = Some(window);
+            }
+
+            let q = q.reshape([batch_size, seq_len, self.num_heads, self.head_dim]);
+            let k = k.reshape([batch_size, seq_len, self.num_heads, self.head_dim]);
+            let v = v.reshape([batch_size, seq_len, self.num_heads, self.head_dim]);
+
+            // _prepare_after_conv: l2-normalise q/k in fp32 (eps 1e-6), scale q by head_dim^-0.5.
+            let q = l2norm(q, 1e-6) * (self.head_dim as f32).powf(-0.5);
+            let k = l2norm(k, 1e-6);
+
+            // Log decay (per-channel scale + bias, then the bounded gate): fp32.
+            let decay = decay_raw.reshape([batch_size, seq_len, self.num_heads, self.head_dim]);
+            let dt_bias = self.dt_bias.val().reshape([1, 1, self.num_heads, self.head_dim]);
+            let a_log = self.a_log.val().reshape([1, 1, self.num_heads, 1]);
+            let scaled = a_log.exp() * (decay + dt_bias);
+            let log_alpha = match self.gate_lower_bound {
+                None => softplus(scaled),
+                Some(bound) => bound * sigmoid(scaled),
+            };
+
+            let beta = sigmoid(beta_raw.clone());
+
+            // RDA: write gate sigmoid(beta+delta), erase gate sigmoid(beta); realised as an fp32
+            // value scale.
+            let ratio = (log_sigmoid(beta_raw.clone()) - log_sigmoid(beta_raw + rda_delta)).exp();
+            let v = v * ratio.unsqueeze_dim::<4>(3);
+
+            let (out, final_state) =
+                burn_chunkwise_rda(q, k, v, log_alpha, beta, recurrent_state, RDA_CHUNK_SIZE);
+
+            if let Some(c) = cache.as_mut() {
+                c.recurrent_states[self.layer_idx] = Some(final_state);
+            }
+
+            // Per-head RMSNorm then sigmoid output gate, both in fp32, one rounding.
+            let num_rows = batch_size * seq_len * self.num_heads;
+            let normed = self.o_norm.forward(out.reshape([num_rows, self.head_dim]));
+            let normed = normed.reshape([batch_size, seq_len, self.proj_size]);
+            normed * sigmoid(gate)
         };
-
-        if let Some(c) = cache.as_mut() {
-            c.recurrent_states[self.layer_idx] = Some(final_state);
-        }
-
-        // Per-head RMSNorm then sigmoid output gate, both in fp32, one rounding. The reference
-        // normalizes each (batch, token, head) row separately, so the head dim is the last axis of
-        // the rank-3 view and the result is folded back afterwards.
-        let num_rows = batch_size * seq_len * self.num_heads;
-        let normed = self.o_norm.forward(out.reshape([num_rows, self.head_dim]));
-        let normed = normed.reshape([batch_size, seq_len, self.proj_size]);
-        let gated = normed * sigmoid(gate);
 
         gemv(
             gated.reshape([batch_size, seq_len, self.proj_size]),
@@ -1258,21 +1295,24 @@ impl PerLayerInputGate {
     /// `stream [B, T, n, C]`, `layer_input [B, T, width]` -> `[B, T, n, C]`.
     pub fn forward(&self, stream: Tensor<4>, layer_input: Tensor<3>) -> Tensor<4> {
         let [batch_size, seq_len, _, _] = stream.dims();
+        let [_, _, width] = layer_input.dims();
+        if batch_size == 1 && seq_len == 1 && width <= 256 {
+            return kernels::ple_gate_fused(
+                stream,
+                self.gate.val(),
+                layer_input,
+                self.projection.val(),
+                self.output_norm.weight.val(),
+                self.output_norm.eps as f32,
+            );
+        }
+
         // The mean of the streams is the unnormalized post-FFN state.
         let hidden = stream.clone().mean_dim(2).squeeze_dim::<3>(2); // [B, T, C]
-        let gated = if batch_size == 1 && seq_len == 1 {
-            gelu_approximate(kernels::f32_gemv_t_partial_sum(hidden, self.gate.val())) * layer_input
-        } else {
-            let gate_w = self.gate.val().transpose().unsqueeze_dim::<3>(0); // [1, hidden, width]
-            gelu_approximate(hidden.matmul(gate_w)) * layer_input
-        };
-        let projected = if batch_size == 1 && seq_len == 1 {
-            kernels::f32_gemv_t_partial_sum(gated, self.projection.val())
-        } else {
-            let proj_w = self.projection.val().transpose().unsqueeze_dim::<3>(0); // [1, width, hidden]
-            gated.matmul(proj_w)
-        };
-        let delta = self.output_norm.forward(projected); // [B, T, C]
+        let gate_w = self.gate.val().transpose().unsqueeze_dim::<3>(0); // [1, hidden, width]
+        let gated = gelu_approximate(hidden.matmul(gate_w)) * layer_input; // [B, T, width]
+        let proj_w = self.projection.val().transpose().unsqueeze_dim::<3>(0); // [1, width, hidden]
+        let delta = self.output_norm.forward(gated.matmul(proj_w)); // [B, T, C]
         stream + delta.unsqueeze_dim::<4>(2)
     }
 }
@@ -1324,7 +1364,7 @@ pub struct DecoderLayer {
 }
 
 impl DecoderLayer {
-           #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         stream: Tensor<4>, // [B, T, n, C]
@@ -1347,11 +1387,10 @@ impl DecoderLayer {
         let t0 = std::time::Instant::now();
 
         // ---- attention site ---------------------------------------------------
-        let (agg_attn, h_post, h_res) = self
+        let (branch_in, h_post, h_res) = self
             .self_attn_raon_mhc
-            .route_and_aggregate(stream.clone());
+            .route_and_aggregate(stream.clone(), &self.input_layernorm);
         let stream_attn = stream.reshape([flat_rows, num_streams, dim]);
-        let branch_in = self.input_layernorm.forward(agg_attn);
 
         sync_gpu(&dev);
         let t1 = std::time::Instant::now();
@@ -1379,11 +1418,11 @@ impl DecoderLayer {
         );
 
         // ---- MLP site ---------------------------------------------------------
-        let (agg_mlp, h_post, h_res) = self
-            .mlp_raon_mhc
-            .route_and_aggregate(rows.clone().reshape([batch_size, seq_len, num_streams, dim]));
+        let (branch_in, h_post, h_res) = self.mlp_raon_mhc.route_and_aggregate(
+            rows.clone().reshape([batch_size, seq_len, num_streams, dim]),
+            &self.post_attention_layernorm,
+        );
         let stream_f32 = rows.reshape([flat_rows, num_streams, dim]);
-        let branch_in = self.post_attention_layernorm.forward(agg_mlp);
 
         sync_gpu(&dev);
         let t3 = std::time::Instant::now();
