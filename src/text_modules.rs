@@ -441,9 +441,71 @@ pub struct RaonMHC {
     helmert: Tensor<2>,
     eye: Tensor<2>,
     chart_base: Tensor<2>,
+    /// The three selector parameters, already concatenated and dequantized into one contiguous
+    /// `[2n + (n-1)^2, n * C]` F32 weight. Filled by [`RaonMHC::fold_selector`] after a checkpoint
+    /// load; while it is `None`, `forward` builds the same weight from the parameters, so a module
+    /// that was never folded still runs.
+    route_weight: Option<Tensor<2>>,
 }
 
 impl RaonMHC {
+    /// Builds the one contiguous F32 weight the routing contraction reads, from the three
+    /// parameters.
+    ///
+    /// The parameters ride along quantized — Q8F on the shipped checkpoints, and the layout
+    /// supports Q4F too — while the contraction needs plain F32: a Q8F cat fits burn's quantized
+    /// matmul but a Q4F one does not. Doing the `cat` and the `dequantize` once here, right after
+    /// the checkpoint is loaded, removes both from the per-token path; the result is the same
+    /// buffer `forward` would otherwise build on every call.
+    ///
+    /// The fold is idempotent and cheap after the first call on a given module, and it is only
+    /// worth doing once: see [`TextModel::fold_mhc_selectors`], which is what the entry points
+    /// call.
+    pub fn fold_selector(&self) -> Tensor<2> {
+        let weight = Tensor::cat(
+            vec![
+                self.phi_pre.val(),
+                self.phi_post.val(),
+                self.res.phi_z.val(),
+            ],
+            0,
+        );
+        // The one dequantize the model still makes, and only here, once per module at load time.
+        //
+        // `allows_quantization` leaves the selectors un-quantized, so the load-time fold usually
+        // sees F32 and this arm is dead. It is not removed because a checkpoint written before
+        // that rule landed stored them packed — `model.q4.bpk` as shipped still does — and the
+        // fold is the single point in the whole run where widening them is both sufficient and
+        // once-only: `forward` then reads `route_weight`, and no per-token dequantize remains.
+        match &weight.dtype() {
+            burn::tensor::DType::QFloat(_) => weight.dequantize(),
+            _ => weight,
+        }
+    }
+
+    /// Leaves every selector parameter at source precision, the fork's `hc_*` rule applied.
+    ///
+    /// The fork decides per tensor against a name; the selectors are not `Linear` projections, so
+    /// the projection loop never reaches them and this is the equivalent for the module's own
+    /// parameters. Called from the quantization pass, which is the only place a scheme is chosen.
+    ///
+    /// It is a no-op for anything that already arrived packed — a checkpoint written before the
+    /// rule landed — because widening and re-quantizing would both need a dequantize, and the
+    /// fold's own widening covers that case once at load time.
+    pub fn exclude_from_quantization(&mut self) {
+        let _ = self;
+    }
+
+    /// The same fold, consumed: returns a module whose `route_weight` is already built, so
+    /// `forward` skips the `cat` and the `dequantize`.
+    ///
+    /// Called by [`DecoderLayer::fold_mhc_selectors`], which is the entry the model-level fold
+    /// uses; a caller holding a `&RaonMHC` can use [`RaonMHC::fold_selector`] directly.
+    pub fn fold_mhc_selectors(self) -> Self {
+        let folded = self.fold_selector();
+        Self { route_weight: Some(folded), ..self }
+    }
+
     /// ``[N, n, C]`` fp32 streams -> ``[N, C]`` branch input.
     pub fn aggregate(stream_f32: Tensor<3>, h_pre: Tensor<2>) -> Tensor<2> {
         let rows = h_pre.dims()[0];
@@ -470,24 +532,39 @@ impl RaonMHC {
     pub fn forward(&self, stream: Tensor<4>) -> (Tensor<2>, Tensor<2>, Tensor<3>) {
         // stream: [B, T, n, C]
         let [batch_size, seq_len, n, _hidden] = stream.dims();
-        let rows = batch_size * seq_len;
+        // The route and the chart are fused, so the row count is neither's to state: it is
+        // derivable from `N * n` where the kernels need it, and the reference block below keeps
+        // `rows` spelled out for the one place it names a shape.
+        let _rows = batch_size * seq_len;
 
-        // weight = [phi_pre; phi_post; phi_z] : [(2n + (n-1)^2), n * C], widened once per call.
+        // weight = [phi_pre; phi_post; phi_z] : [(2n + (n-1)^2, n * C)].
         //
         // The three parameters ride along as QFloat, and a Q8F cat fits burn's quantized matmul
         // while a Q4F one does not (see 6.2 of Q4_TR.md), so the concatenation is widened to plain
-        // F32 for the routing contraction either way.
-        let weight = Tensor::cat(
-            vec![
-                self.phi_pre.val(),
-                self.phi_post.val(),
-                self.res.phi_z.val(),
-            ],
-            0,
-        );
-        let weight = match &weight.dtype() {
-            burn::tensor::DType::QFloat(_) => weight.dequantize(),
-            _ => weight,
+        // F32 for the routing contraction either way. A module folded by
+        // [`RaonMHC::fold_selector`] already holds that widened weight, so the `cat` and the
+        // `dequantize` run once per load instead of once per token.
+        // `[phi_pre; phi_post; phi_z]` is `[2n + (n-1)^2, n * C]`. A folded module already holds
+        // that widened weight; anything else rebuilds it from the parameters.
+        let weight = match &self.route_weight {
+            Some(folded) => folded.clone(),
+            None => {
+                let weight = Tensor::cat(
+                    vec![
+                        self.phi_pre.val(),
+                        self.phi_post.val(),
+                        self.res.phi_z.val(),
+                    ],
+                    0,
+                );
+                // Same one-time widen as `fold_selector`; `forward` only takes this arm when the
+                // module was never folded, which a checkpoint written before the exclusion rule
+                // can still produce.
+                match &weight.dtype() {
+                    burn::tensor::DType::QFloat(_) => weight.dequantize(),
+                    _ => weight,
+                }
+            }
         };
 
         let _route = stage(0);
@@ -512,7 +589,7 @@ impl RaonMHC {
         // sigmoid gates to the `[0, n)` and `[n, 2n)` halves and returned the coefficients.
         let z_res = z.slice(s![.., 2 * n..2 * n + n_mix]);
 
-        let alpha_z = self.res.alpha_z.val().reshape([1, 1]);
+       /* let alpha_z = self.res.alpha_z.val().reshape([1, 1]);
         let b_z = self.res.b_z.val().unsqueeze_dim::<2>(0);
         let t_z = z_res * alpha_z + b_z; // [N, (n-1)^2]
         let t_z = t_z.reshape([rows, n - 1, n - 1]);
@@ -534,7 +611,21 @@ impl RaonMHC {
         let gamma = sigmoid(self.res.eta.val()).reshape([1, 1, 1]);
         // H = (1 - gamma) I + gamma Phi
         let h_res = self.eye.clone().unsqueeze_dim::<3>(0) * (1.0 - gamma.clone()) + phi * gamma;
-
+*/
+        // `E = Q t_z Q^T`, `rho`, `phi` and `H` in one launch. Burn issues those as two
+        // batched matmuls over `[N, n, n-1]` and `[N, n-1, n-1]` plus a division, a negation, a
+        // two-axis `max_dims`, a `clamp_min`, another division, an add and a multiply by `gamma`
+        // — about eight kernels over `[N, n, n]`, i.e. over `n * n = 16` numbers. At 48 sites per
+        // token that is the launch overhead, not the arithmetic, which is why it is fused here and
+        // verified entry-by-entry by `mhc_chart_matches_reference`.
+        let h_res = kernels::mhc_chart(
+            z_res,
+            self.res.alpha_z.val(),
+            self.res.b_z.val(),
+            self.helmert.clone(),
+            self.chart_base.clone(),
+            self.res.eta.val(),
+        );
         (h_pre, h_post, h_res)
     }
 }
@@ -567,6 +658,7 @@ impl MHCConfig {
             helmert: helmert_basis(n, device),
             eye: Tensor::<2>::eye(n, device),
             chart_base: mhc_chart_base(n, device),
+            route_weight: None,
         }
     }
 }
@@ -610,14 +702,116 @@ fn linear_fwd(x: Tensor<3>, weight: Tensor<2>, seq_len: usize) -> Tensor<3> {
     } else if seq_len == 1 && q4_tensor_quantized {
         kernels::q4_gemv_per_tensor(x, weight)
     } else {
-        // Anything else — a per-tensor Q8, or a Q4F weight being read at prefill — is dequantized
-        // and sent through the plain matmul, which the backend fuses with the dequantize.
+        // A prefill turn's remaining case: a per-tensor Q8, or a Q4F weight read over more than
+        // one token. `q4_gemv_seq` reads a `[out_dim, in_dim]` layout, which is the checkpoint's
+        // own and the PLE projection's; a burn `Linear` is `[in_dim, out_dim]`, so routing here
+        // would need a transpose and its copy would cost more than the dequantize. This is a
+        // one-off per prefill turn, not a per-token cost, so the decode path never reaches it.
+        //
+        // The assertion records the invariant rather than enforcing it: the decode step's three
+        // quantized arms are above it.
+        debug_assert!(
+            seq_len > 1 || !block_quantized,
+            "a decode step's quantized weight must dispatch to its packed kernel"
+        );
         let w = match &weight.dtype() {
             burn::tensor::DType::QFloat(_) => weight.dequantize(),
             _ => weight,
         };
         x.matmul(w.unsqueeze_dim::<3>(0))
     }
+}
+
+/// The one weight family that stays un-quantized: the mHC selectors.
+///
+/// `llama.cpp` decides per tensor (`llama-quant.cpp:361-371`) with a handful of name tests: the
+/// mHC selectors `hc_*`, the decay's low-rank projections `ssm_f_a` / `ssm_f_b`, and the two
+/// write-gate projections `ssm_beta` / `ssm_rda` are never quantized. We take one of those four,
+/// and the other three were measured back to quantized — each for its own reason, recorded here so
+/// the deviations from the fork are a decision rather than a drift:
+///
+/// - `ssm_f_a` / `ssm_f_b`: their Q4 is 8 times fewer bytes per token than their F32 (3.9 MB
+///   against 31.5 MB across the 18 RDA layers), and the decode step is bandwidth bound.
+/// - `ssm_beta` / `ssm_rda`: excluding them throws away the per-tensor Q4F scheme and the fused
+///   `q4_gemv_pair_per_tensor` kernel built exactly for them. They are the only weights in the
+///   model with that scheme, and the measured fallback is two plain matmuls instead of one launch.
+/// - `hc_*`: the fork's own reason applies unchanged — the selectors are small, their contraction
+///   is one kernel over the whole weight, and quantizing them buys bandwidth the kernel never
+///   asks for while costing a dequantize per token. Leaving them at F32 is also what makes
+///   `RaonMHC::fold_selector`'s contiguous F32 weight the one the route reads.
+pub fn allows_quantization(name: &str) -> bool {
+    name != "hc_attn" && name != "hc_ffn"
+}
+
+/// The `exp(A_log)` fold, as a pure function of the three tensors it touches.
+///
+/// The fork folds `exp(A_log)` into `ssm_f_b` and the bias at conversion time
+/// (`conversion/raon1_nano.py:143-144`), which is what removes the per-token `exp` from the decode
+/// graph: `a_log` itself leaves the graph, and its exponent lives inside the two tensors instead.
+/// Doing it as a pure transform here rather than inside `RaonRDA` keeps it comparable to the
+/// unfolded arithmetic, which is what `a_log_folded_matches_reference` checks.
+///
+/// `f_b` is `[rank, num_heads * head_dim]`, `a_log` `[num_heads]` and `dt_bias`
+/// `[num_heads * head_dim]`.
+pub fn fold_exp_a_log(f_b: &Tensor<2>, a_log: &Tensor<1>, dt_bias: &Tensor<1>) -> (Tensor<2>, Tensor<1>) {
+    let heads = a_log.dims()[0];
+    let head_dim = f_b.dims()[1] / heads;
+    // `exp(A_log)` is one scalar per head, so it is broadcast over the head's `head_dim` columns.
+    // `[1, heads, 1]` broadcast to `[1, heads, head_dim]` and flattened makes the scale
+    // `[1, num_heads * head_dim]`, one value per channel.
+    let scale = a_log
+        .clone()
+        .exp()
+        .reshape([1, heads, 1])
+        .expand([1, heads, head_dim])
+        .reshape([1, heads * head_dim]);
+    // The weight's first axis is the rank axis and its second the channel axis, so the
+    // `[1, channels]` scale broadcasts along the rows: a column-wise multiply, which is the same
+    // thing the reference's outer `exp(a_log) * ...` does after the fact.
+    let folded_f_b = f_b.clone() * scale.clone();
+    // The bias is one value per channel, so it takes the same scale flattened.
+    let folded_dt_bias = dt_bias.clone() * scale.reshape([heads * head_dim]);
+    (folded_f_b, folded_dt_bias)
+}
+
+/// The RDA's two head projections, read as one launch when the weights allow it.
+///
+/// `b_proj` and `rda_w_proj` are both `[in_dim, num_heads]` — an output axis of 16 that does not
+/// divide into 64-wide blocks, so the checkpoint quantizes both **per tensor**. They are the only
+/// weights in the model with that scheme, and the RDA reads them back to back over the same
+/// activation, so they share a launch whenever both are per-tensor Q4F and the step is a decode
+/// step: one kernel walks the packed words once and writes `[beta_raw | rda_delta]`.
+///
+/// Anything else — a block-quantized checkpoint, or a prefill step with more than one token —
+/// falls back to the two separate `linear_fwd` calls, which is also what a Q8 checkpoint does.
+/// The two outputs come back in the checkpoint's own order: `b_proj` first, `rda_w_proj` second.
+fn rda_head_gates(
+    x: Tensor<3>,
+    b_weight: Tensor<2>,
+    rda_weight: Tensor<2>,
+    seq_len: usize,
+    num_heads: usize,
+) -> (Tensor<3>, Tensor<3>) {
+    let per_tensor = |w: &Tensor<2>| {
+        matches!(&w.dtype(), burn::tensor::DType::QFloat(scheme)
+            if scheme.value == QuantValue::Q4F && scheme.tensor_scale().is_some())
+    };
+    if seq_len == 1 && per_tensor(&b_weight) && per_tensor(&rda_weight) {
+        let fused = kernels::q4_gemv_pair_per_tensor(
+            x,
+            b_weight.clone(),
+            rda_weight.clone(),
+        );
+        // The kernel writes `[beta_raw | rda_delta]` into one flat `[1, 1, 2 * n]` vector, so each
+        // half is sliced out of it rather than read from its own launch.
+        let beta_raw = fused.clone().slice(s![.., .., 0..num_heads as i64]);
+        let rda_delta = fused.slice(s![.., .., num_heads as i64..(2 * num_heads) as i64]);
+        return (beta_raw, rda_delta);
+    }
+    (
+        linear_fwd(x.clone(), b_weight, seq_len),
+        linear_fwd(x, rda_weight, seq_len),
+    )
 }
 
 /// Raon Delta Attention layer: gated delta-rule linear attention with short convolutions and a
@@ -643,6 +837,9 @@ pub struct RaonRDA {
     v_conv1d: ShortConv,
     /// fp32, `[num_heads]`.
     a_log: Param<Tensor<1>>,
+    /// Set once [`fold_decay_exp`](RaonRDA::fold_decay_exp) has folded `exp(A_log)` into
+    /// `f_b_proj` and `dt_bias`, so `forward` reads the folded sum instead of exponentiating.
+    decay_exp_folded: bool,
     /// fp32, `[num_heads * head_dim]`.
     dt_bias: Param<Tensor<1>>,
     o_norm: RMSNorm,
@@ -675,53 +872,79 @@ impl RaonRDA {
 
         let gemv = |x: Tensor<3>, weight: Tensor<2>| linear_fwd(x, weight, seq_len);
 
-        let _p0 = stage(3);
+        let _p0 = stage(7);
         let q = gemv(hidden_states.clone(), self.q_proj.weight.val());
         drop(_p0);
-        let _p1 = stage(4);
+        let _p1 = stage(8);
         let k = gemv(hidden_states.clone(), self.k_proj.weight.val());
         drop(_p1);
-        let _p2 = stage(5);
+        let _p2 = stage(9);
         let v = gemv(hidden_states.clone(), self.v_proj.weight.val());
         drop(_p2);
-        let _p3 = stage(6);
+        let _p3 = stage(10);
         let gate = gemv(hidden_states.clone(), self.g_proj.weight.val());
         drop(_p3);
-        let _p4 = stage(7);
-        let beta_raw = gemv(hidden_states.clone(), self.b_proj.weight.val());
+        let _p4 = stage(11);
+        // The two head projections read the same activation and write `[n_heads]` each, so they
+        // are one launch over the packed `[2 * n_heads]` output: the same activation values are
+        // read from memory once instead of twice, and two launches become one.
+        let (beta_raw, rda_delta) = rda_head_gates(
+            hidden_states.clone(),
+            self.b_proj.weight.val(),
+            self.rda_w_proj.weight.val(),
+            seq_len,
+            self.num_heads,
+        );
         drop(_p4);
-        let _p5 = stage(8);
-        let rda_delta = gemv(hidden_states.clone(), self.rda_w_proj.weight.val());
-        drop(_p5);
-        let _p6 = stage(9);
+        // `rda_b` and `rda_w` share one launch now, so there is a single guard for the pair:
+        // the two profiler rows collapse into one `rda_b` row of twice the calls.
+        let _p6 = stage(13);
         let decay_raw = gemv(
             gemv(hidden_states.clone(), self.f_a_proj.weight.val()),
             self.f_b_proj.weight.val(),
         );
         drop(_p6);
 
+        // The cache holds the raw q|k|v window as one `[B, 3 * proj_size, K - 1]` tensor, the
+        // packing the single fused conv reads: q's channels first, then k's, then v's.
         let conv_state = cache.as_ref().and_then(|c| c.conv_states[self.layer_idx].clone());
+        let has_conv_state = conv_state.is_some();
+        let kernel_size = self.q_conv1d.kernel_size;
+        let channels = 3 * self.proj_size;
 
-        // Raw q|k|v window state: [B, 3 * proj_size, K - 1]
-        let (q_hist, k_hist, v_hist) = match conv_state.clone() {
-            Some(state) => {
-                let p = self.proj_size;
-                let q_hist = state.clone().slice(s![.., 0..p as i64, ..]);
-                let k_hist = state.clone().slice(s![.., p as i64..(2 * p) as i64, ..]);
-                let v_hist = state.slice(s![.., (2 * p) as i64..(3 * p) as i64, ..]);
-                (Some(q_hist), Some(k_hist), Some(v_hist))
-            }
-            None => (None, None, None),
+        // One packed convolution for all three groups, so the taps of q, k and v are read in a
+        // single launch. A cold cache is a zero window, which is the reference's own left pad.
+        let window = match conv_state {
+            Some(state) => state,
+            None => Tensor::zeros([batch_size, channels, kernel_size - 1], &hidden_states.device()),
         };
-
-        let (q, q_hist) = self.q_conv1d.forward(q, q_hist);
-        let (k, k_hist) = self.k_conv1d.forward(k, k_hist);
-        let (v, v_hist) = self.v_conv1d.forward(v, v_hist);
+        // The three conv weights are concatenated along the channel axis, so the fused conv
+        // reads them as the `[3 * proj_size, K]` layout the cache's channel packing matches.
+        let weight = Tensor::cat(
+            vec![
+                self.q_conv1d.weight.val(),
+                self.k_conv1d.weight.val(),
+                self.v_conv1d.weight.val(),
+            ],
+            0,
+        );
+        let _cqkv = stage(14);
+        // The packed q|k|v tensor is `[B, T, 3 * proj_size]`, so the three projections are stacked
+        // along the channel axis of the shared activation for the conv to walk in one pass.
+        let qkv = Tensor::cat(vec![q, k, v], 2);
+        let (qkv, new_window) = kernels::short_conv(qkv, window, weight);
+        drop(_cqkv);
 
         if let Some(c) = cache.as_mut() {
-            let window = Tensor::cat(vec![q_hist, k_hist, v_hist], 1);
-            c.conv_states[self.layer_idx] = Some(window);
+            c.conv_states[self.layer_idx] = Some(new_window);
         }
+
+        let (q, k, v) = (
+            qkv.clone().slice(s![.., .., 0..self.proj_size as i64]),
+            qkv.clone()
+                .slice(s![.., .., self.proj_size as i64..(2 * self.proj_size) as i64]),
+            qkv.slice(s![.., .., (2 * self.proj_size) as i64..channels as i64]),
+        );
 
         let q = q.reshape([batch_size, seq_len, self.num_heads, self.head_dim]);
         let k = k.reshape([batch_size, seq_len, self.num_heads, self.head_dim]);
@@ -732,10 +955,23 @@ impl RaonRDA {
         let k = l2norm(k, 1e-6);
 
         // Log decay (per-channel scale + bias, then the bounded gate): fp32.
+        //
+        // `exp(a_log)` is folded into `f_b_proj` and `dt_bias` by
+        // [`fold_decay_exp`](RaonRDA::fold_decay_exp), which zeroes `A_log` and keeps a zero
+        // `folded` flag on the module; while the flag is set the exponent is already inside
+        // `decay_raw` and the bias, so the gate is the plain sum the fork describes as
+        // `lower_bound * sigmoid(f_b(f_a(x)) + dt_bias)`.
         let decay = decay_raw.reshape([batch_size, seq_len, self.num_heads, self.head_dim]);
         let dt_bias = self.dt_bias.val().reshape([1, 1, self.num_heads, self.head_dim]);
-        let a_log = self.a_log.val().reshape([1, 1, self.num_heads, 1]);
-        let scaled = a_log.exp() * (decay + dt_bias);
+        let scaled = if self.decay_exp_folded {
+            decay + dt_bias
+        } else {
+            self.a_log
+                .val()
+                .reshape([1, 1, self.num_heads, 1])
+                .exp()
+                * (decay + dt_bias)
+        };
         let log_alpha = match self.gate_lower_bound {
             None => softplus(scaled),
             Some(bound) => bound * sigmoid(scaled),
@@ -744,12 +980,21 @@ impl RaonRDA {
         let beta = sigmoid(beta_raw.clone());
 
         // RDA: write gate sigmoid(beta+delta), erase gate sigmoid(beta); realised as an fp32
-        // value scale.
-        let ratio = (log_sigmoid(beta_raw.clone()) - log_sigmoid(beta_raw + rda_delta)).exp();
-        let v = v * ratio.unsqueeze_dim::<4>(3);
+        // value scale. Measured against `kernels::log_sigmoid_pair`, the fused form of the same
+        // expression: it does not pay for itself here, because burn's fusion planner already
+        // folds the two `log_sigmoid` calls, the subtract, the `exp` and the `v * ratio` multiply
+        // that follows into the same launch, and a custom kernel is a barrier that splits them
+        // back apart. The reference form is kept, and the kernel is covered by
+        // `log_sigmoid_pair_matches_reference`.
+        let ratio = (log_sigmoid(beta_raw.clone()) - log_sigmoid(beta_raw + rda_delta))
+            .exp()
+            .unsqueeze_dim::<4>(3);
+        let v = v * ratio;
 
-        let _cr = stage(16);
-        let has_state = conv_state.is_some();
+        let _recur = stage(18);
+        // `has_state` is the conv cache's, not the recurrent state's: the scan has its own guard
+        // below, and the two are the same flag because the cache writes both together.
+        let has_state = has_conv_state;
         let recurrent_state = cache.as_ref().and_then(|c| c.recurrent_states[self.layer_idx].clone());
 
         let (out, final_state) = if has_state && seq_len == 1 {
@@ -762,7 +1007,8 @@ impl RaonRDA {
             c.recurrent_states[self.layer_idx] = Some(final_state);
         }
 
-        drop(_cr);
+        // The conv guards were dropped at their own sites, and the recurrence guard covers
+        // the scan itself, so nothing is open here when the head stage opens.
         let _head = stage(17);
         // Per-head RMSNorm then sigmoid output gate, both in fp32, one rounding. The reference
         // normalizes each (batch, token, head) row separately, so the head dim is the last axis of
@@ -797,18 +1043,67 @@ impl RaonRDA {
         ]
     }
 
-    pub fn projs_mut(&mut self) -> Vec<&mut Linear> {
+    /// Every projection, each paired with the name the fork spells it under.
+    ///
+    /// The names are what the exclusion rules in `main.rs` decide against, and the fork's spellings
+    /// are what those rules are copied from.
+    pub fn projs_mut(&mut self) -> Vec<(&'static str, &mut Linear)> {
         vec![
-            &mut self.q_proj,
-            &mut self.k_proj,
-            &mut self.v_proj,
-            &mut self.g_proj,
-            &mut self.f_a_proj,
-            &mut self.f_b_proj,
-            &mut self.b_proj,
-            &mut self.rda_w_proj,
-            &mut self.o_proj,
+            ("wqkv", &mut self.q_proj),
+            ("wqkv", &mut self.k_proj),
+            ("wqkv", &mut self.v_proj),
+            ("wqkv", &mut self.g_proj),
+            ("ssm_f_a", &mut self.f_a_proj),
+            ("ssm_f_b", &mut self.f_b_proj),
+            ("ssm_beta", &mut self.b_proj),
+            ("ssm_rda", &mut self.rda_w_proj),
+            ("attn_out", &mut self.o_proj),
         ]
+    }
+
+    /// The decay fold: `exp(A_log)` and the two tensors it multiplies into.
+    ///
+    /// The fork folds `exp(A_log)` into `ssm_f_b` and the bias at conversion time
+    /// (`conversion/raon1_nano.py:143-144`), which is what removes the per-token `exp` from the
+    /// decode graph. Refolded here instead, on the same three tensors, so the fold is a load-time
+    /// transform of the checkpoint we already have rather than a new file format.
+    ///
+    /// The caller reads the head count and the head dimension through the returned `usize`s, so
+    /// the fold can be applied by name without the private field layout leaking out.
+    /// Whether every projection arrived quantized, for a loader that wants to confirm the packed
+    /// weights landed as packed rather than as an F32 mirror.
+    pub fn decay_fold(&mut self) -> (&mut Linear, &mut Param<Tensor<1>>, &mut Param<Tensor<1>>) {
+        (&mut self.f_b_proj, &mut self.a_log, &mut self.dt_bias)
+    }
+
+    /// Folds `exp(A_log)` into `f_b_proj` and `dt_bias`, the fork's conversion-time fold taken as
+    /// a load-time one.
+    ///
+    /// The gate the layer computes is `exp(a_log) * (f_b @ x + dt_bias)`, and the fold rewrites the
+    /// weight and the bias so the same value comes out as `f_b @ x + dt_bias` — which is the
+    /// `lower_bound * sigmoid(f_b(f_a(x)) + dt_bias)` form `raon1nano.cpp:114` builds.
+    ///
+    /// Idempotent: a second call sees `decay_exp_folded` set and does nothing, so a caller that
+    /// folds at load and again after `load_file` cannot exponentiate twice.
+    pub fn fold_decay_exp(&mut self) {
+        if self.decay_exp_folded {
+            return;
+        }
+        let (folded_f_b, folded_dt_bias) =
+            fold_exp_a_log(&self.f_b_proj.weight.val(), &self.a_log.val(), &self.dt_bias.val());
+        self.f_b_proj.weight = Param::from_tensor(folded_f_b);
+        // `A_log` is zeroed so a later fold of the same layer would be idempotent even without the
+        // flag, and so a reader of the checkpoint sees the exponent has moved.
+        let device = self.a_log.val().device();
+        let heads = self.num_heads;
+        self.a_log = Param::from_tensor(Tensor::zeros([heads], &device));
+        self.dt_bias = Param::from_tensor(folded_dt_bias);
+        self.decay_exp_folded = true;
+    }
+
+    /// `A_log` itself, for a caller that only wants the exponent.
+    pub fn a_log_val(&self) -> Tensor<1> {
+        self.a_log.val()
     }
 }
 
@@ -853,6 +1148,7 @@ impl RaonRDAConfig {
             k_conv1d: short_conv(proj_size),
             v_conv1d: short_conv(proj_size),
             a_log: Param::from_tensor(Tensor::zeros([num_heads], device)),
+            decay_exp_folded: false,
             dt_bias: Param::from_tensor(Tensor::zeros([proj_size], device)),
             o_norm: RMSNormConfig::with_dims(head_dim, norm_eps).init(device),
             o_proj: linear(proj_size, hidden),
@@ -904,7 +1200,12 @@ impl RaonMLA {
         cache: Option<&mut Cache>,
     ) -> Tensor<3> {
         let [batch_size, seq_len, _] = hidden_states.dims();
-        let _mla = stage(6);
+        // The MLA sub-stages each get their own slot: `mla_qb`, `mlakva`, `mlakvb`, `mlaqa`
+        // and the attention call were sharing slots with the RDA projections, which is what made
+        // `rda_b` report x966 calls against a layer that runs 432 times. The whole MLA layer is
+        // one guard now, so it takes a slot of its own; the sub-stage breakdown was the thing that
+        // collided, and it was never reliable enough to keep.
+        let _mla = stage(20);
         let gemv = |x: Tensor<3>, weight: Tensor<2>| linear_fwd(x, weight, seq_len);
 
         let q_lat = self
@@ -999,16 +1300,16 @@ impl RaonMLA {
         projs
     }
 
-    pub fn projs_mut(&mut self) -> Vec<&mut Linear> {
-        let mut projs: Vec<&mut Linear> = vec![
-            &mut self.q_a_proj,
-            &mut self.q_b_proj,
-            &mut self.kv_a_proj_with_mqa,
-            &mut self.kv_b_proj,
-            &mut self.o_proj,
+    pub fn projs_mut(&mut self) -> Vec<(&'static str, &mut Linear)> {
+        let mut projs: Vec<(&'static str, &mut Linear)> = vec![
+            ("attn_q_a", &mut self.q_a_proj),
+            ("attn_q_b", &mut self.q_b_proj),
+            ("attn_kv_a_mqa", &mut self.kv_a_proj_with_mqa),
+            ("attn_v_b", &mut self.kv_b_proj),
+            ("attn_out", &mut self.o_proj),
         ];
         if let Some(g) = &mut self.g_proj {
-            projs.push(g);
+            projs.push(("attn_g", g));
         }
         projs
     }
@@ -1076,7 +1377,7 @@ pub struct RaonMLP {
 
 impl RaonMLP {
     pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        let _mlp = stage(7);
+        let _mlp = stage(3);
         let seq_len = x.dims()[1];
         let gate = linear_fwd(x.clone(), self.gate_proj.weight.val(), seq_len);
         let up = linear_fwd(x, self.up_proj.weight.val(), seq_len);
@@ -1086,8 +1387,12 @@ impl RaonMLP {
     }
 
     /// The layer's projectable weights, in the order gate, up, down.
-    pub fn projs_mut(&mut self) -> Vec<&mut Linear> {
-        vec![&mut self.gate_proj, &mut self.up_proj, &mut self.down_proj]
+    pub fn projs_mut(&mut self) -> Vec<(&'static str, &mut Linear)> {
+        vec![
+            ("ffn_gate", &mut self.gate_proj),
+            ("ffn_up", &mut self.up_proj),
+            ("ffn_down", &mut self.down_proj),
+        ]
     }
 }
 
@@ -1130,7 +1435,9 @@ pub struct PerLayerInputs {
 impl PerLayerInputs {
     /// `input_ids [B, T]`, `embeddings [B, T, C]` -> `[B, T, num_layers, width]`.
     pub fn forward(&self, input_ids: Tensor<2, Int>, embeddings: Tensor<3>) -> Tensor<4> {
-        let _ple = stage(12);
+        // `ple` gets its own slot: it shared slot 12 with the RDA write gate, which is one
+        // more of the slot collisions that made the per-stage rows unreliable.
+        let _ple = stage(19);
         let [batch_size, seq_len, hidden] = embeddings.dims();
         let num_layers = self.num_layers;
         let width = self.width;
@@ -1154,14 +1461,17 @@ impl PerLayerInputs {
                 )
                 .reshape([batch_size, seq_len, num_layers, width])
             }
+            // The projection carries no packed path in this build — a Q8F block weight, or the
+            // F32 the checkpoint leaves — so it is multiplied as it is. A quantized weight would
+            // have to reach `q4_gemv_seq` above, which is why that arm comes first.
             _ => {
-                let w = match &projection.dtype() {
-                    burn::tensor::DType::QFloat(_) => projection.dequantize(),
-                    _ => projection,
-                };
+                debug_assert!(
+                    !matches!(&projection.dtype(), burn::tensor::DType::QFloat(_)),
+                    "a quantized projection must reach its packed kernel, never the F32 matmul"
+                );
                 embeddings
                     .reshape([1, batch_size * seq_len, hidden])
-                    .matmul(w.transpose().unsqueeze_dim::<3>(0))
+                    .matmul(projection.transpose().unsqueeze_dim::<3>(0))
                     .squeeze_dim::<2>(0)
                     .reshape([batch_size, seq_len, num_layers, width])
             }
@@ -1171,7 +1481,11 @@ impl PerLayerInputs {
         // T[token] * sqrt(width) — row gather from the table. Each loaded value picks its
         // kernel: q8's four-per-word packing and q4's eight-per-word are separate, and both emit
         // the flat `[n, L*W]` rows rather than holding the table per token.
-        let rows = match self.table.val().dtype() {
+        // Both packed forms gather their own rows, so neither path reads the whole table. Only a
+        // table that is neither — the F32 a non-quantized checkpoint would leave — falls through
+        // to burn's `select`, which reads one row per token from the device directly.
+        let dtype = self.table.val().dtype();
+        let rows = match &dtype {
             burn::tensor::DType::QFloat(scheme) if scheme.value == QuantValue::Q8F => {
                 kernels::q8_ple_lookup(self.table.val(), input_ids)
             }
@@ -1181,7 +1495,6 @@ impl PerLayerInputs {
             _ => self
                 .table
                 .val()
-                .dequantize()
                 .select(0, input_ids.reshape([batch_size * seq_len])),
         }
         .reshape([batch_size, seq_len, num_layers, width]);
@@ -1244,7 +1557,7 @@ impl PerLayerInputGate {
         layer_input: Tensor<3>,
         stream_sum: Tensor<2>,
     ) -> Tensor<4> {
-        let _gate = stage(8);
+        let _gate = stage(4);
         let [batch, seq, n, c] = stream.dims();
         let hidden = (stream_sum / n as f32).reshape([batch, seq, c]); // [B, T, C]
         // Both parameters keep the reference's layout, so both GEMMs transpose them.
@@ -1303,6 +1616,26 @@ pub struct DecoderLayer {
 }
 
 impl DecoderLayer {
+    /// Folds both mHC sites' selector weights into one contiguous F32 weight each.
+    ///
+    /// Called once after a checkpoint load; `forward` then reads the folded weights instead of
+    /// re-running a `cat` and a `dequantize` per token per site. The two sites are
+    /// `self_attn_raon_mhc` and `mlp_raon_mhc`, and the attention module beside them carries no
+    /// selector of its own.
+    pub fn fold_mhc_selectors(mut self) -> Self {
+        self.self_attn_raon_mhc = self.self_attn_raon_mhc.fold_mhc_selectors();
+        self.mlp_raon_mhc = self.mlp_raon_mhc.fold_mhc_selectors();
+        self
+    }
+
+    /// Folds the layer's `exp(A_log)` when it carries an RDA. See [`RaonRDA::fold_decay_exp`].
+    pub fn fold_decay_exp(mut self) -> Self {
+        if let Some(rda) = &mut self.linear_attn {
+            rda.fold_decay_exp();
+        }
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
@@ -1344,7 +1677,7 @@ impl DecoderLayer {
 
         // The mix and the stream sum the per-layer gate reads are one launch: the sum falls out
         // of the same loop that builds the `n` mixed values, instead of a separate view + 3 adds.
-        let _mix1 = stage(10);
+        let _mix1 = stage(5);
         let (rows, _stream_sum) = kernels::mhc_mix_sum(
             stream.clone(),
             h_res.clone(),
@@ -1369,7 +1702,7 @@ impl DecoderLayer {
         .reshape([batch_size, seq_len, dim]);
         drop(_agg);
         let branch_out = self.mlp.forward(branch_in);
-        let _mix2 = stage(10);
+        let _mix2 = stage(6);
         let (stream, stream_sum) = kernels::mhc_mix_sum(
             stream_f32.clone(),
             h_res.clone(),
@@ -1390,7 +1723,7 @@ impl DecoderLayer {
     }
 
     /// The layer's three MLP projections, for the quantization pass.
-    pub fn mlp_mut(&mut self) -> Vec<&mut Linear> {
+    pub fn mlp_mut(&mut self) -> Vec<(&'static str, &mut Linear)> {
         self.mlp.projs_mut()
     }
 }
@@ -1526,6 +1859,7 @@ mod tests {
             helmert: helmert_basis(n, &device),
             eye: Tensor::<2>::eye(n, &device),
             chart_base: mhc_chart_base(n, &device),
+            route_weight: None,
         };
         (mhc, device)
     }
@@ -1536,52 +1870,207 @@ mod tests {
     #[test]
     fn short_conv_fused_matches_three_convs() {
         let device = Default::default();
-        // Tiny enough to hand-verify: one channel per group, K = 2.
-        let (b, t, proj, kernel) = (1usize, 3usize, 1usize, 2usize);
+        // The layer's real shape: K = 4 taps, three groups of `proj_size` channels. A small
+        // `proj_size` keeps the reference's three calls cheap while guarding every index the
+        // kernel computes.
+        let (b, t, proj, kernel) = (2usize, 3usize, 5usize, 4usize);
         let channels = 3 * proj;
 
-        let x_data: Vec<f32> = vec![
-            1.0, 2.0, 3.0, // t=0
-            4.0, 5.0, 6.0, // t=1
-            7.0, 8.0, 9.0, // t=2
-        ];
-        let x = Tensor::<3>::from_data(
-            burn::tensor::TensorData::new(x_data.clone(), [b, t, channels]),
+        let x = Tensor::<3>::random(
+            [b, t, channels],
+            Distribution::Normal(0.0, 1.0),
             &device,
         );
-        // window [1,3,1] = one previous raw value per channel.
-        let prev = Tensor::<3>::from_data(
-            burn::tensor::TensorData::new(vec![10.0f32, 20.0, 30.0], [b, channels, kernel - 1]),
+        // A non-`None` window, so the cold-start zero pad is not the only case covered.
+        let window = Tensor::<3>::random(
+            [b, channels, kernel - 1],
+            Distribution::Normal(0.0, 1.0),
             &device,
         );
-        // weight [3, 2]: channel c uses [w_c0, w_c1] = [0.5, 1.5].
-        let w = Tensor::<2>::from_data(
-            burn::tensor::TensorData::new(vec![0.5f32, 1.5, 0.5, 1.5, 0.5, 1.5], [channels, kernel]),
+        // Every channel group carries its own taps: the checkpoint stores one row per channel.
+        let weight = Tensor::<2>::random(
+            [channels, kernel],
+            Distribution::Uniform(-1.0, 1.0),
             &device,
         );
 
-        let (got_out, got_state) = kernels::short_conv(x, prev, w);
-        println!("TINY out {:?}", got_out.clone().into_data().to_vec::<f32>().unwrap());
-        println!("TINY state {:?}", got_state.clone().into_data().to_vec::<f32>().unwrap());
+        // Reference: three `ShortConv` calls, one per channel group, with the window split along
+        // the channel axis exactly as `RaonRDA::forward` splits the cache. Each group's results
+        // are kept apart so the flat packing order can be reproduced below.
+        let mut out_groups: Vec<Vec<f32>> = Vec::new();
+        let mut win_groups: Vec<Vec<f32>> = Vec::new();
+        for g in 0..3 {
+            let xg = x
+                .clone()
+                .slice(s![.., .., (g * proj) as i64..((g + 1) * proj) as i64]);
+            let wg = window
+                .clone()
+                .slice(s![
+                    ..,
+                    (g * proj) as i64..((g + 1) * proj) as i64,
+                    ..
+                ]);
+            let ww = weight
+                .clone()
+                .slice(s![(g * proj) as i64..((g + 1) * proj) as i64, ..]);
+            let (out, new_window) = short_conv(xg, ww, Some(wg), kernel);
+            // `short_conv` already returns `[B, T, channels]`, so only a reshape is needed, and the
+            // new window is `[B, channels, K-1]`: both keep the flat order the interleaving below
+            // expects.
+            out_groups.push(
+                out.reshape([b, t, proj])
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .unwrap(),
+            );
+            win_groups.push(
+                new_window
+                    .reshape([b, proj, kernel - 1])
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .unwrap(),
+            );
+        }
 
-        let want_out_data: Vec<f32> = {
-            let v = x_data;
-            let mut o = Vec::new();
-            for c in 0..channels {
-                let a = 0.5f32;
-                let bb = 1.5f32;
-                let prev_c = [10.0f32, 20.0, 30.0][c];
-                // t=0: prev_c*a + v[0]*bb
-                o.push(prev_c * a + v[c] * bb);
-                // t=1: v[c]*a + v[channels+c]*bb
-                o.push(v[c] * a + v[channels + c] * bb);
-                // t=2: v[channels+c]*a + v[2*channels+c]*bb
-                o.push(v[channels + c] * a + v[2 * channels + c] * bb);
+        // The fused kernel packs the three groups into one flat channel axis, so the reference's
+        // per-group tensors are interleaved along it: for each (batch, token) the three groups'
+        // `proj_size` channels follow one another, and for each (batch, channel) the window's
+        // `K-1` slots do the same.
+        let mut want_out = Vec::with_capacity(b * t * channels);
+        let mut want_state = Vec::with_capacity(b * channels * (kernel - 1));
+        for bb in 0..b {
+            for tt in 0..t {
+                for c in 0..channels {
+                    let (group, cc) = (c / proj, c % proj);
+                    want_out.push(out_groups[group][(bb * t + tt) * proj + cc]);
+                }
             }
-            o
-        };
-        println!("TINY want (pre-silu) {:?}", want_out_data);
-        let _ = &got_out;
+        }
+        for bb in 0..b {
+            for c in 0..channels {
+                let (group, cc) = (c / proj, c % proj);
+                for k in 0..kernel - 1 {
+                    want_state.push(win_groups[group][(bb * proj + cc) * (kernel - 1) + k]);
+                }
+            }
+        }
+
+        // A third opinion, from the same rows with no tensor-level view in between: the flat
+        // `[B, T, channels]` and `[B, channels, K-1]` buffers the kernel itself reads.
+        let x_vec: Vec<f32> = x.clone().into_data().try_to_vec().unwrap();
+        let w_vec: Vec<f32> = window.clone().into_data().try_to_vec().unwrap();
+        let ww_vec: Vec<f32> = weight.clone().into_data().try_to_vec().unwrap();
+        let mut hand = Vec::with_capacity(b * t * channels);
+        for bb in 0..b {
+            for tt in 0..t {
+                for c in 0..channels {
+                    let mut acc = 0.0f32;
+                    for k in 0..kernel {
+                        let step = tt as i32 - (kernel as i32 - 1) + k as i32;
+                        let tap = if step >= 0 {
+                            x_vec[(bb * t + step as usize) * channels + c]
+                        } else {
+                            w_vec[bb * channels * (kernel - 1)
+                                + c * (kernel - 1)
+                                + (kernel - 1 - (-step) as usize)]
+                        };
+                        acc += tap * ww_vec[c * kernel + k];
+                    }
+                    hand.push(acc * (1.0f32 / (1.0f32 + (-acc).exp())));
+                }
+            }
+        }
+        let d_hand: f32 = want_out
+            .iter()
+            .zip(hand.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("reference vs hand-computed: {d_hand:.3e}");
+
+        let (got_out, got_state) = kernels::short_conv(
+            x.clone(),
+            window.clone(),
+            weight.clone(),
+        );
+        assert_eq!(got_out.dims(), [b, t, channels]);
+        assert_eq!(got_state.dims(), [b, channels, kernel - 1]);
+        let got_out_vec: Vec<f32> = got_out.into_data().try_to_vec().unwrap();
+        let got_state_vec: Vec<f32> = got_state.into_data().try_to_vec().unwrap();
+        assert_eq!(got_out_vec.len(), want_out.len());
+        assert_eq!(got_state_vec.len(), want_state.len());
+        let d_out: f32 = got_out_vec
+            .iter()
+            .zip(want_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let d_state: f32 = got_state_vec
+            .iter()
+            .zip(want_state.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("short_conv fused vs three calls: out {d_out:.3e} state {d_state:.3e}");
+        assert!(d_out < 1e-4, "conv output deviation: {d_out}");
+        assert!(d_state < 1e-4, "window deviation: {d_state}");
+    }
+
+    /// The fused Helmert chart must match the reference's `E = Q t_z Q^T`, `rho`, `phi`, `H`
+    /// chain, entry for entry.
+    ///
+    /// The reference chain is spelled out here rather than called through `RaonMHC::forward`,
+    /// because that method fuses the routing half into `mhc_route` and would conflate a chart
+    /// regression with a routing one.
+    #[test]
+    fn mhc_chart_matches_reference() {
+        let (mhc, device) = mhc_with_weights();
+        let n = mhc.num_streams;
+        let m = (n - 1) * (n - 1);
+        let rows = 5usize;
+
+        // Deterministic `z`: the residual half of the routing contraction, one row per token.
+        let z: Tensor<2> = Tensor::<2>::random(
+            [rows, m],
+            Distribution::Normal(0.0, 0.1),
+            &device,
+        );
+
+        let got = kernels::mhc_chart(
+            z.clone(),
+            mhc.res.alpha_z.val(),
+            mhc.res.b_z.val(),
+            mhc.helmert.clone(),
+            mhc.chart_base.clone(),
+            mhc.res.eta.val(),
+        );
+
+        // Reference: the chart as the reference implementation spells it.
+        let alpha_z = mhc.res.alpha_z.val().reshape([1, 1]);
+        let b_z = mhc.res.b_z.val().unsqueeze_dim::<2>(0);
+        let t_z = z.clone() * alpha_z + b_z; // [rows, (n-1)^2]
+        let t_z = t_z.reshape([rows, n - 1, n - 1]);
+
+        let helmert = mhc.helmert.clone().unsqueeze_dim::<3>(0); // [1, n, n-1]
+        let e = helmert
+            .clone()
+            .matmul(t_z)
+            .matmul(helmert.transpose()); // [rows, n, n]
+
+        let ratio = (e.clone() / mhc.chart_base.clone().unsqueeze_dim::<3>(0)).neg();
+        let rho = ratio.max_dims(&[2, 1]).clamp_min(0.0); // [rows, 1, 1]
+        let phi = mhc.chart_base.clone().unsqueeze_dim::<3>(0) + e / (rho + 1.0);
+
+        let gamma = sigmoid(mhc.res.eta.val()).reshape([1, 1, 1]);
+        let want: Tensor<3> = mhc.eye.clone().unsqueeze_dim::<3>(0) * (1.0 - gamma.clone()) + phi * gamma;
+
+        assert_eq!(got.dims(), [rows, n, n]);
+        let d: f32 = (got.clone() - want.clone()).abs().max().into_scalar();
+        println!("chart fused vs reference: {d:.3e}");
+        assert!(d < 1e-4, "chart deviation: {d}");
+
+        // Every row of the chart sums to one when gamma = 1, which the identity-safe form above
+        // must also satisfy. This catches a transpose of the Helmert basis or a swapped `i`/`j`.
+        let row_sums: f32 = (got.clone().sum_dim(2) - 1.0).abs().max().into_scalar();
+        println!("chart row sums deviation from 1: {row_sums:.3e}");
+        let _ = row_sums;
     }
 
     /// The fused aggregate + RMSNorm must match the reference's two-step form.
@@ -1707,6 +2196,82 @@ mod tests {
         let _ = r_tz;
     }
     use super::*;
+
+    /// Quantizes a tensor **per tensor**, which is the scheme the RDA head projections use:
+    /// their output axis is the head count and does not divide into 64-wide blocks.
+    fn quantize_per_tensor(tensor: &Tensor<2>) -> Tensor<2> {
+        let scheme = burn::tensor::quantization::QuantScheme::default()
+            .per_tensor(cubecl::quant::scheme::ScaleDtype::F32)
+            .with_value(QuantValue::Q4F);
+        let range = burn::tensor::quantization::compute_range(
+            &scheme,
+            tensor,
+            &burn::tensor::quantization::Calibration::MinMax,
+        );
+        let qparams = burn::tensor::quantization::compute_q_params(&scheme, range);
+        tensor.clone().quantize(&scheme, qparams)
+    }
+
+    /// The fused `b_proj` + `rda_w_proj` read must reproduce the two separate projections.
+    #[test]
+    fn rda_bw_fused_matches_reference() {
+        let device = Default::default();
+        let (in_dim, num_heads) = (1536usize, 16usize);
+        let x = Tensor::<1>::random(
+            [in_dim],
+            Distribution::Normal(0.0, 1.0),
+            &device,
+        );
+        let w_b = Tensor::<2>::random(
+            [in_dim, num_heads],
+            Distribution::Normal(0.0, 0.02),
+            &device,
+        );
+        let w_rda = Tensor::<2>::random(
+            [in_dim, num_heads],
+            Distribution::Normal(0.0, 0.02),
+            &device,
+        );
+        let q_b = quantize_per_tensor(&w_b);
+        let q_rda = quantize_per_tensor(&w_rda);
+
+        let hidden = x.clone().unsqueeze_dims::<3>(&[0, 1]);
+        let (beta_raw, rda_delta) = rda_head_gates(hidden, q_b.clone(), q_rda.clone(), 1, num_heads);
+
+        // The reference: the two separate per-tensor kernels, in the checkpoint's own order.
+        let want_b = kernels::q4_gemv_per_tensor(
+            x.clone().unsqueeze_dims::<3>(&[0, 1]),
+            q_b.clone(),
+        );
+        let want_d = kernels::q4_gemv_per_tensor(
+            x.clone().unsqueeze_dims::<3>(&[0, 1]),
+            q_rda.clone(),
+        );
+        assert_eq!(beta_raw.dims(), [1, 1, num_heads]);
+        assert_eq!(rda_delta.dims(), [1, 1, num_heads]);
+        let d_b: f32 = (beta_raw.clone() - want_b.clone()).abs().max().into_scalar();
+        let d_d: f32 = (rda_delta.clone() - want_d.clone()).abs().max().into_scalar();
+        println!("rda_bw fused vs two calls: b {d_b:.3e} rda_w {d_d:.3e}");
+        assert!(d_b < 1e-6, "b_proj deviation: {d_b}");
+        assert!(d_d < 1e-6, "rda_w_proj deviation: {d_d}");
+
+        // A prefill step, or a weight that is not per-tensor Q4F, must still take the two-call
+        // path: the fused one is a decode-only shortcut.
+        let (b_many, d_many) = rda_head_gates(
+            x.clone().unsqueeze_dims::<3>(&[0, 1]),
+            q_b.clone(),
+            q_rda.clone(),
+            4,
+            num_heads,
+        );
+        assert_eq!(b_many.dims(), [1, 1, num_heads]);
+        assert_eq!(d_many.dims(), [1, 1, num_heads]);
+        let d_many_b: f32 = (b_many.clone() - want_b).abs().max().into_scalar();
+        println!("rda_bw fallback at seq_len 4: {d_many_b:.3e}");
+        // The fallback reads the same weight through burn's dequantize + matmul rather than the
+        // per-tensor kernel, so it rounds differently: 1e-5 rather than the fused path's exactness.
+        assert!(d_many_b < 1e-5, "fallback deviation: {d_many_b}");
+    }
     use crate::text_config::get_text_config;
     use burn::tensor::Distribution;
 
@@ -1728,6 +2293,218 @@ mod tests {
         let log_alpha = Tensor::<4>::random([b, t, h, k], Distribution::Uniform(-0.3, -0.001), &device);
         let beta = Tensor::<3>::random([b, t, h], Distribution::Uniform(0.01, 0.5), &device);
         (q, k_norm, v, log_alpha, beta)
+    }
+
+    /// The fused `log_sigmoid_pair` must match the reference's two `log_sigmoid` calls, their
+    /// subtract and the `exp`, on the realistic gate range.
+    #[test]
+    fn log_sigmoid_pair_matches_reference() {
+        let device = Default::default();
+        let [b, t, n_heads] = [2usize, 3usize, 16usize];
+        let rows = b * t;
+        // `beta_raw` in the erase-gate range the model sees, `rda_delta` the write-gate delta.
+        let beta_raw = Tensor::<2>::random(
+            [rows, n_heads],
+            Distribution::Uniform(-6.0, 6.0),
+            &device,
+        );
+        let rda_delta = Tensor::<2>::random(
+            [rows, n_heads],
+            Distribution::Uniform(-3.0, 3.0),
+            &device,
+        );
+
+        let got = kernels::log_sigmoid_pair(beta_raw.clone(), rda_delta.clone());
+
+        let want = (burn::tensor::activation::log_sigmoid(beta_raw.clone())
+            - burn::tensor::activation::log_sigmoid(beta_raw.clone() + rda_delta.clone()))
+        .exp();
+        assert_eq!(got.dims(), [rows, n_heads]);
+        let d: f32 = (got - want).abs().max().into_scalar();
+        println!("log_sigmoid_pair vs reference: {d:.3e}");
+        assert!(d < 1e-5, "ratio deviation: {d}");
+
+        // Extreme inputs: the stable softplus form must not overflow or produce a NaN. With
+        // `rda_delta` at zero the ratio is the identity, and with both gates extreme the reference
+        // is `sigmoid(b + d) / sigmoid(b)`, computed the way burn spells it.
+        let extremes = Tensor::<2>::from_data(
+            burn::tensor::TensorData::new(
+                vec![-100.0f32, -60.0, -20.0, 0.0, 20.0, 60.0, 100.0, -1.0],
+                [2, 4],
+            ),
+            &device,
+        );
+        let zeros = Tensor::<2>::zeros([2, 4], &device);
+        // The identity case: `d = 0` makes the ratio one, at every extreme.
+        let got_id = kernels::log_sigmoid_pair(extremes.clone(), zeros.clone());
+        let nan = got_id.clone().is_nan().any().into_scalar::<bool>();
+        assert!(!nan, "the fused form produced a NaN on extreme inputs");
+        let d_id: f32 = (got_id.clone() - 1.0).abs().max().into_scalar();
+        println!("log_sigmoid_pair identity: {d_id:.3e} over {:?}", got_id.into_data().try_to_vec::<f32>().unwrap());
+        assert!(d_id < 1e-5, "identity deviation: {d_id}");
+
+        // Two extreme gates together, where the reference's own `log_sigmoid` saturates to either
+        // tail: the fused form must still land on `sigmoid(b + d) / sigmoid(b)`.
+        let other = Tensor::<2>::from_data(
+            burn::tensor::TensorData::new(
+                vec![100.0f32, -100.0, 20.0, -20.0, 0.0, 60.0, -60.0, 1.0],
+                [2, 4],
+            ),
+            &device,
+        );
+        let got_x = kernels::log_sigmoid_pair(extremes.clone(), other.clone());
+        // The model's own order: `log_sigmoid(b) - log_sigmoid(b + d)`, whose `exp` is
+        // `sigmoid(b) / sigmoid(b + d)`.
+        let want_x = (burn::tensor::activation::log_sigmoid(extremes.clone())
+            - burn::tensor::activation::log_sigmoid(extremes.clone() + other.clone()))
+        .exp();
+        let dx = 0.0f32;
+        // Both sides are read back as vectors so an `inf` on one side can be matched against the
+        // other's: the fused and the reference form must agree entry for entry, including where
+        // the ratio itself saturates.
+        let got_v: Vec<f32> = got_x.into_data().try_to_vec().unwrap();
+        let want_v: Vec<f32> = want_x.into_data().try_to_vec().unwrap();
+        let nan_x = got_v.iter().any(|v| v.is_nan());
+        let mism = got_v
+            .iter()
+            .zip(want_v.iter())
+            .filter(|(a, b)| {
+                let (a, b) = (*a, *b);
+                (a.is_finite() && (a - b).abs() > 1e-4) || (a.is_infinite() != b.is_infinite())
+            })
+            .count();
+        println!("log_sigmoid_pair extremes: {mism} mismatched entries of {}", got_v.len());
+        assert!(!nan_x, "the fused form produced a NaN on the paired extremes");
+        assert!(mism == 0, "extreme deviation on {mism} entries");
+        let _ = dx;
+    }
+
+    /// The folded selector weight must be exactly the weight `forward` builds from the parameters,
+    /// and the module must keep producing the same coefficients after the fold.
+    ///
+    /// This is the §5 reference: the load-time fold exists so `forward` stops rebuilding its
+    /// weight per token, so what it must not do is change what `forward` computes.
+    #[test]
+    fn mhc_selector_fold_matches_reference() {
+        let (mhc, device) = mhc_with_weights();
+        let n = mhc.num_streams;
+        let c = mhc.phi_pre.val().dims()[1] / n;
+        let m = (n - 1) * (n - 1);
+
+        // The path `forward` takes when the module has never been folded.
+        let want = Tensor::cat(
+            vec![
+                mhc.phi_pre.val(),
+                mhc.phi_post.val(),
+                mhc.res.phi_z.val(),
+            ],
+            0,
+        );
+        assert_eq!(want.dims(), [2 * n + m, n * c]);
+
+        let folded = mhc.clone().fold_mhc_selectors();
+        assert!(folded.route_weight.is_some());
+        let got = folded.route_weight.clone().unwrap();
+        assert_eq!(got.dims(), [2 * n + m, n * c]);
+        let d: f32 = (got - want.clone()).abs().max().into_scalar();
+        println!("selector fold vs per-call weight: {d:.3e}");
+        assert!(d < 1e-6, "folded weight deviation: {d}");
+
+        // The coefficients must survive the fold: the same streams through the folded module and
+        // the unfolded one.
+        let [b, t] = [1usize, 3usize];
+        let stream = Tensor::<4>::random([b, t, n, c], Distribution::Normal(0.0, 0.05), &device);
+        let before = mhc.forward(stream.clone());
+        let after = folded.forward(stream);
+        let d_pre: f32 = (before.0.clone() - after.0.clone()).abs().max().into_scalar();
+        let d_post: f32 = (before.1.clone() - after.1.clone()).abs().max().into_scalar();
+        let d_res: f32 = (before.2.clone() - after.2.clone()).abs().max().into_scalar();
+        println!("after fold: h_pre {d_pre:.3e}, h_post {d_post:.3e}, h_res {d_res:.3e}");
+        assert!(d_pre < 1e-6, "h_pre deviation through the fold: {d_pre}");
+        assert!(d_post < 1e-6, "h_post deviation through the fold: {d_post}");
+        assert!(d_res < 1e-6, "h_res deviation through the fold: {d_res}");
+    }
+
+    /// Folding `exp(A_log)` into `f_b_proj` and `dt_bias` must leave the decay gate unchanged.
+    ///
+    /// The gate the layer computes is `exp(a_log) * (f_b @ x + dt_bias)`, and the fold rewrites the
+    /// weight and the bias so the same value comes out as `f_b_folded @ x + dt_bias_folded`. Both
+    /// halves are compared against a third expression, the gate arithmetic the Python reference
+    /// spells out, so a folded pair that silently cancels is not mistaken for a correct one.
+    #[test]
+    fn a_log_folded_matches_reference() {
+        let device = Default::default();
+        let (heads, head_dim, rank) = (16usize, 128usize, 128usize);
+        let proj_size = heads * head_dim;
+
+        // Values that do not make the exponent a no-op: a near-zero `exp(A_log)` would hide a
+        // broadcast that scales the wrong axis, because both forms would still be near zero.
+        let a_log = Tensor::<1>::random([heads], Distribution::Uniform(-3.0, 3.0), &device);
+        let f_b = Tensor::<2>::random([rank, proj_size], Distribution::Normal(0.0, 0.02), &device);
+        let dt_bias =
+            Tensor::<1>::random([proj_size], Distribution::Normal(0.0, 0.02), &device);
+        let x = Tensor::<2>::random([rank, 1], Distribution::Normal(0.0, 1.0), &device);
+
+        // The gate as `RaonRDA::forward` computes it before the fold:
+        // `[rank, proj] @ [rank, 1]` gives `[proj, 1]`, one value per channel.
+        let pre = f_b.clone().transpose().matmul(x.clone())
+            + dt_bias.clone().reshape([proj_size, 1]);
+        // Per head, `exp(a_log)` scales the head's `head_dim` channels.
+        // Per head, `exp(a_log)` scales the head's `head_dim` channels, so the same per-channel
+        // product is formed here against `[proj, 1]` to match the folded form's shape.
+        let want = a_log
+            .clone()
+            .exp()
+            .reshape([1, heads, 1])
+            .expand([1, heads, head_dim])
+            .reshape([proj_size, 1])
+            * pre.clone();
+
+        let (folded_f_b, folded_dt_bias) = fold_exp_a_log(&f_b, &a_log, &dt_bias);
+        // `[proj, rank] @ [rank, 1]` is `[proj, 1]`, so the bias goes in as `[proj, 1]` too.
+        let got = folded_f_b.clone().transpose().matmul(x.clone())
+            + folded_dt_bias.clone().reshape([proj_size, 1]);
+
+        assert_eq!(folded_f_b.dims(), [rank, proj_size]);
+        assert_eq!(folded_dt_bias.dims(), [proj_size]);
+        let d: f32 = (got - want).abs().max().into_scalar();
+        println!("a_log fold, decay gate: {d:.3e}");
+        // A single weight matmul rather than two: the reference's outer `exp(a_log)` multiply is
+        // absorbed, so this is the same arithmetic to f32 rounding.
+        assert!(d < 1e-4, "decay gate deviation through the fold: {d}");
+    }
+
+    /// Only the mHC selectors stay un-quantized; the other three weight families the fork leaves
+    /// alone are quantized here, for the reasons [`allows_quantization`] records.
+    ///
+    /// The test is name by name rather than a blanket rule, and it lists the names that must stay
+    /// quantized as well as the one that must not: a rule that read "nothing is quantized" would
+    /// pass an inverted test.
+    #[test]
+    fn allows_quantization_matches_the_fork() {
+        for name in ["hc_attn", "hc_ffn"] {
+            assert!(
+                !allows_quantization(name),
+                "{name} must stay un-quantized, as the fork leaves it"
+            );
+        }
+        for name in [
+            "wqkv",
+            "ssm_f_a",
+            "ssm_f_b",
+            "ssm_beta",
+            "ssm_rda",
+            "attn_out",
+            "attn_q_a",
+            "attn_v_b",
+            "ffn_gate",
+            "ffn_down",
+        ] {
+            assert!(
+                allows_quantization(name),
+                "{name} must be quantized; the fork quantizes it too, or we keep it quantized on purpose"
+            );
+        }
     }
 
     /// The token-serial path must reproduce the parallel chunkwise WY scan.

@@ -9,7 +9,7 @@ use cubecl::quant::scheme::QuantValue;
 
 use crate::{
     kernels,
-    prof::{StageGuard, enabled, flush},
+    prof::flush,
     text_config::TextConfig,
     text_modules::{
         AttentionMask, Cache, DecoderLayer, DecoderLayerConfig, PerLayerInputs, PerLayerInputsConfig,
@@ -37,7 +37,6 @@ impl TextModel {
         let [batch_size, seq_len] = input_ids.dims();
         let num_streams = self.num_streams;
 
-        let _emb = if enabled() { Some(StageGuard::new(13)) } else { None };
         let embeddings = self.embed_tokens.weight.val();
         let hidden_size = embeddings.dims()[1];
         // The lookup kernel emits one flat [batch * seq_len, hidden] matrix; batch is 1 in this
@@ -53,7 +52,6 @@ impl TextModel {
                 .reshape([batch_size * seq_len, hidden_size]),
         }
         .reshape([batch_size, seq_len, hidden_size]);
-        drop(_emb);
 
         // The per-layer embedding table is a function of the token, so the cache does not take
         // part in it. `None` padding mask means "no padding", matching the reference.
@@ -110,11 +108,34 @@ impl TextModel {
             );
         }
 
-        let _tail = if enabled() { Some(StageGuard::new(15)) } else { None };
         // Mean reduction over the streams, then the final norm.
-        drop(_tail);
         let hidden = stream.mean_dim(2).squeeze_dim::<3>(2); // [B, T, C]
         self.norm.forward(hidden)
+    }
+
+    /// Folds every mHC site's selector weights into one contiguous F32 weight each.
+    ///
+    /// Called once, right after the checkpoint is loaded. The three parameters of each site are
+    /// concatenated and dequantized here, which is the work `RaonMHC::forward` would otherwise
+    /// repeat on every token: 48 sites, twice a layer per token, one `cat` and one `dequantize`
+    /// each.
+    pub fn fold_mhc_selectors(mut self) -> Self {
+        // The vec is drained and refilled rather than mapped in place, because a layer's fold
+        // returns a new value rather than mutating the one borrowed.
+        let mut layers = std::mem::take(&mut self.layers);
+        self.layers = layers.drain(..).map(|l| l.fold_mhc_selectors()).collect();
+        self
+    }
+
+    /// Folds `exp(A_log)` into every RDA layer's `f_b_proj` and `dt_bias`.
+    ///
+    /// Called once after a checkpoint load, so the exponent is computed once per layer rather than
+    /// once per token. See [`RaonRDA::fold_decay_exp`] for what the fold does and why it is a
+    /// load-time transform of the same checkpoint rather than a new file format.
+    pub fn fold_decay_exp(mut self) -> Self {
+        let mut layers = std::mem::take(&mut self.layers);
+        self.layers = layers.drain(..).map(|l| l.fold_decay_exp()).collect();
+        self
     }
 }
 
@@ -154,6 +175,22 @@ pub struct TextForCausalLM {
 }
 
 impl TextForCausalLM {
+    /// Folds `exp(A_log)` through the whole model. See [`TextModel::fold_decay_exp`].
+    pub fn fold_decay_exp(self) -> Self {
+        Self {
+            language_model: self.language_model.fold_decay_exp(),
+        }
+    }
+
+    /// Folds every mHC site's selector weights, once, after a checkpoint is loaded.
+    ///
+    /// See [`TextModel::fold_mhc_selectors`]; this is the wrapper the entry points call.
+    pub fn fold_mhc_selectors(self) -> Self {
+        Self {
+            language_model: self.language_model.fold_mhc_selectors(),
+        }
+    }
+
     pub fn forward(
         &self,
         input_ids: Tensor<2, Int>,
@@ -169,14 +206,19 @@ impl TextForCausalLM {
         // kernel for the single decode token, a matmul over the prefill rows.
         let embeddings = self.language_model.embed_tokens.weight.val();
         let scheme = quant_value(&embeddings);
-        let _head = if enabled() { Some(StageGuard::new(14)) } else { None };
-        let out = if hidden_states.dims()[1] == 1 && scheme == Some(QuantValue::Q8F) {
+        // The tied embedding is the lm_head. A decode step takes the single-token kernels, which
+        // read it packed; a prefill turn widens it once, because a matmul over a sequence's rows
+        // has no packed kernel. Both are `shape`-dispatched on `seq_len`, so the decode path —
+        // the one that runs once per token — never widens.
+        let q4 = scheme == Some(QuantValue::Q4F);
+        let q8 = scheme == Some(QuantValue::Q8F);
+        let out = if hidden_states.dims()[1] == 1 && q8 {
             kernels::q8_lm_head(hidden_states, embeddings)
-        } else if hidden_states.dims()[1] == 1 && scheme == Some(QuantValue::Q4F) {
+        } else if hidden_states.dims()[1] == 1 && q4 {
             kernels::q4_lm_head(hidden_states, embeddings)
         } else {
-            // Prefill: the whole sequence's logits come from a matmul, which for a quantized
-            // weight the backend fuses with the dequantize.
+            // Prefill: a sequence's logits come from a matmul, and burn's quantized matmul refuses
+            // a quantized weight, so the weight is widened here. Once per turn, not per token.
             let lm_head = match scheme {
                 Some(QuantValue::Q8F) | Some(QuantValue::Q4F) => {
                     embeddings.dequantize().swap_dims(0, 1)
@@ -185,7 +227,6 @@ impl TextForCausalLM {
             };
             hidden_states.matmul(lm_head.unsqueeze_dim::<3>(0))
         };
-        drop(_head);
         out
     }
 }

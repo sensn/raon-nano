@@ -10,20 +10,22 @@ use std::time::Instant;
 /// How many guarded entries form one measurement window.
 pub const WINDOW: u64 = 24;
 
-/// 18 stage slots, enough for every site of one layer plus the model-level stages.
-pub static NS: [AtomicU64; 18] = [
+/// 21 stage slots: every guarded site on the decode path, no two sharing a counter.
+pub static NS: [AtomicU64; 21] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0),
 ];
-pub static COUNT: [AtomicU64; 18] = [
+pub static COUNT: [AtomicU64; 21] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0),
 ];
 static WINDOW_N: AtomicU64 = AtomicU64::new(0);
 static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -47,16 +49,16 @@ pub fn flush() {
         return;
     }
     let names = [
-        "mhc_route", "chart", "agg_norm", "rda_head", "conv_v", "rda_v", "mla_qb",
-        "mlaqa", "mlakva", "mlakvb", "mix_sum", "input_gate", "ple", "head",
-        "embed", "lm_head", "conv_q", "conv_k",
+        "mhc_route", "chart", "agg_norm", "mlp", "input_gate", "mix_attn", "mix_mlp",
+        "rda_q", "rda_k", "rda_v", "rda_g", "rda_b", "rda_w", "rda_fab",
+        "conv_q", "conv_k", "conv_v", "rda_head", "rda_recur", "mla", "ple",
     ];
     let mut total = 0u64;
-    for i in 0..18usize {
+    for i in 0..21usize {
         total += NS[i].load(Relaxed);
     }
     println!("--- stage window ({} calls) ---", win);
-    for i in 0..18usize {
+    for i in 0..21usize {
         let ns = NS[i].swap(0, Relaxed);
         let c = COUNT[i].swap(0, Relaxed);
         if ns == 0 && c == 0 {

@@ -19,11 +19,9 @@ use raon_nano::{
     model::{TextForCausalLM, TextForCausalLMConfig},
     prof,
     text_config::{TextConfig, get_text_config},
-    text_modules::Cache,
+    text_modules::{Cache, allows_quantization},
 };
 use tokenizers::Tokenizer;
-
-
 
 /// Special tokens of `chat_template.jinja` (ChatML markers, looked up in the tokenizer).
 /// Written as escape sequences so the bytes on disk are unambiguous.
@@ -38,7 +36,8 @@ fn main() {
         _profile_q4();
         return;
     }
-    _chat_q4();
+   _chat_q4();
+   // _chat()
 }
 
 /// One decode step, timed against `device.sync()` so the GPU work is actually finished.
@@ -48,6 +47,9 @@ fn _profile_q4() {
     let config = get_text_config();
     let model = TextForCausalLMConfig::new().init(&config, &device);
     let model = model.load_file("./model.q4.bpk");
+    // Same two load-time folds as the chat entry point: see `fold_mhc_selectors` and
+    // `fold_decay_exp`.
+    let model = model.fold_mhc_selectors().fold_decay_exp();
     device.sync().unwrap();
 
     let mut cache = Cache::new(config.num_hidden_layers);
@@ -86,7 +88,6 @@ fn _profile_q4() {
         acc[acc.len()/2], acc[0], acc[acc.len()-1]);
     println!("=> {:.2} tok/s", 1000.0 / mean);
 }
-
 
 //---------GPU SAMPLER Start-------
 /// sample_next_token Helper Function
@@ -193,7 +194,6 @@ fn sample_next_token_gpu(
     Tensor::<1, Int>::from_ints([chosen].as_slice(), device).unsqueeze_dim::<2>(0)
 }
 
-
 /// The Q8 chat loop: loads `./model.bpk`.
 fn _chat() {
     _chat_from("./model.bpk", "chat");
@@ -218,6 +218,11 @@ fn _chat_from(path: &str, label: &str) {
     let config = get_text_config();
     let model = TextForCausalLMConfig::new().init(&config, &device);
     let model = model.load_file(path);
+    // Two load-time folds: the mHC selectors become one contiguous F32 weight per site, so they
+    // are read without a per-token `cat` and `dequantize`, and `exp(A_log)` moves into the RDA's
+    // `f_b_proj` and `dt_bias`, so the exponent leaves the per-token path. Both are the fork's own
+    // folds, taken at load time rather than at conversion time.
+    let model = model.fold_mhc_selectors().fold_decay_exp();
     _chat_with(model, &config, &device, label, 1024);
 }
 
@@ -430,8 +435,6 @@ fn _chat_with(
               &sampler,
           );
           device.sync().unwrap();
-
-
 
         }
 
@@ -816,6 +819,21 @@ fn _quantize_q4_and_save() {
     _quantize_step(QuantValue::Q4F, "./model.q4.bpk");
 }
 
+/// Quantizes one linear weight by name, leaving it untouched when the name is excluded.
+fn quantize_weight(
+    weight: &mut Param<Tensor<2>>,
+    name: &str,
+    block: usize,
+    quantizers: &mut [Quantizer],
+) {
+    if !allows_quantization(name) {
+        return;
+    }
+    // `_quantize` takes a parameter and hands one back, and the weight it would otherwise keep
+    // live is the caller's own: cloning it in and assigning the result out is the whole effect.
+    *weight = _quantize(Param::from_tensor(weight.val()), quantizers, block);
+}
+
 /// Shared body of the quantize steps, parameterised by the value type and the output file.
 ///
 /// Q4 takes the same per-parameter scheme choice as Q8 — `per_block([64])` where the trailing
@@ -872,17 +890,24 @@ fn _quantize_step(value: QuantValue, path: &str) {
         // Every projection of a raon layer is a bias-free `Linear`, so they all take the
         // quantized path. The scheme is picked per weight by its trailing axis, the same way the
         // kernels read it.
-        for linear in layer.mlp_mut() {
-            linear.weight = _quantize(linear.weight.clone(), &mut quantizers, BLOCK);
+        for (name, linear) in layer.mlp_mut() {
+            quantize_weight(&mut linear.weight, name, BLOCK, &mut quantizers);
         }
         if let Some(self_attn) = &mut layer.self_attn {
-            for linear in self_attn.projs_mut() {
-                linear.weight = _quantize(linear.weight.clone(), &mut quantizers, BLOCK);
+            for (name, linear) in self_attn.projs_mut() {
+                quantize_weight(&mut linear.weight, name, BLOCK, &mut quantizers);
             }
         }
+        // The `exp(A_log)` fold runs first, before the scheme is chosen, for the same reason the
+        // fork folds at conversion time: the exponent belongs inside `f_b_proj` and `dt_bias`, so
+        // the block scheme is calibrated on the values that will actually be stored. Quantizing the
+        // unfolded weight and scaling it afterwards would leave the two tensors disagreeing.
+        if let Some(rda) = &mut layer.linear_attn {
+            rda.fold_decay_exp();
+        }
         if let Some(linear_attn) = &mut layer.linear_attn {
-            for linear in linear_attn.projs_mut() {
-                linear.weight = _quantize(linear.weight.clone(), &mut quantizers, BLOCK);
+            for (name, linear) in linear_attn.projs_mut() {
+                quantize_weight(&mut linear.weight, name, BLOCK, &mut quantizers);
             }
         }
         device.sync().unwrap();

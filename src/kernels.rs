@@ -403,6 +403,57 @@ fn q4_gemv_per_tensor_kernel(
     output[pos] = acc * scale[0];
 }
 
+/// Two per-tensor Q4F GEMVs with the same activation, as one launch.
+///
+/// The RDA layer reads `b_proj` and `rda_w_proj`, both `[in_dim, n_heads]`, one right after the
+/// other: the same `in_dim` activation values are read from memory twice, and two launches are
+/// issued, to produce `2 * n_heads` numbers. Walking both weights in a single pass halves the
+/// activation traffic and halves the launch count.
+///
+/// Each weight carries its own per-tensor scale, so the two halves of the output are scaled by
+/// their own: the result is bit-identical to two separate `q4_gemv_per_tensor` calls, which is
+/// what `rda_bw_fused_matches_reference` checks.
+#[cube(launch)]
+fn q4_gemv_pair_per_tensor_kernel(
+    hidden_states: &Tensor<f32>,  // [in_dim]
+    w_a: &Tensor<u32>,            // [in_dim, out_dim / 8] packed Q4F words
+    scale_a: &Tensor<f32>,        // [1]
+    w_b: &Tensor<u32>,            // [in_dim, out_dim / 8] packed Q4F words
+    scale_b: &Tensor<f32>,        // [1]
+    output: &mut Tensor<f32>,     // [2 * out_dim] — a's half first, then b's
+    #[comptime] in_dim: usize,
+    #[comptime] out_dim: usize,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos >= 2 * out_dim {
+        terminate!()
+    }
+    // The output's halves pick their weight and scale; the low half is `a`, the high half `b`.
+    let is_b = pos >= out_dim;
+    let (word_idx_base, scale) = if is_b {
+        (pos - out_dim, scale_b[0])
+    } else {
+        (pos, scale_a[0])
+    };
+    let shift = u32::cast_from(word_idx_base % 8) * 4u32;
+    let col = word_idx_base / 8;
+    let words_per_row = out_dim / 8;
+    let mut acc = 0.0f32;
+    let u = 8usize;
+    for blk in 0..(in_dim / u) {
+        #[unroll]
+        for j in 0..u {
+            let row = blk * u + j;
+            let word_idx = row * words_per_row + col;
+            let word = if is_b { w_b[word_idx] } else { w_a[word_idx] };
+            let raw = ((word >> shift) & 15u32) as u8;
+            let signed = ((raw << 4) as i8) >> 4;
+            acc += f32::cast_from(signed) * hidden_states[row];
+        }
+    }
+    output[pos] = acc * scale;
+}
+
 /// The Q4 counterpart of [`q8_gemv_partial_sum_kernel`].
 #[cube(launch)]
 fn q4_gemv_partial_sum_kernel(
@@ -860,6 +911,20 @@ pub trait CustomKernels: Backend {
 
     /// A Q4F GEMV over a **per-tensor** quantized weight. See [`q4_gemv_per_tensor_kernel`].
     ///
+    /// Two **per-tensor** Q4F GEMVs with one shared activation, as one launch.
+    ///
+    /// `w_a` and `w_b` are both `[in_dim, out_dim]`; the output is `[2 * out_dim]`, a's half first.
+    /// See [`q4_gemv_pair_per_tensor_kernel`].
+    #[fusion(meta=|_hidden_states: &TensorSpec, w_a: &TensorSpec, _w_b: &TensorSpec| {
+        let [_in_dim, out_dim] = w_a.shape.dims::<2>();
+        TensorSpec::new(Shape::from([2 * out_dim]), DType::F32)
+    })]
+    fn q4_gemv_pair_per_tensor(
+        hidden_states: FloatTensor<Self>,
+        w_a: QuantizedTensor<Self>,
+        w_b: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self>;
+
     /// The RDA head projections `b_proj` / `rda_w_proj` are the only weights with this scheme:
     /// their output axis is the head count, 16, so they cannot be quantized per 64-wide block.
     #[fusion(meta=|_hidden_states: &TensorSpec, weights: &TensorSpec| {
@@ -899,11 +964,13 @@ pub trait CustomKernels: Backend {
     /// window. `weight` is `[channels, K]`, so its first axis is the channel count and the second
     /// gives the window length; the sequence length comes from the activation's own element count.
     #[fusion(meta=|x: &TensorSpec, _window: &TensorSpec, weight: &TensorSpec| {
-        let [channels, kernel_size] = weight.shape.dims::<2>();
-        let seq_len = x.shape.num_elements() / channels;
+        // `x` is `[B, T, channels]`, so the batch sequence axes come from it directly and `weight`
+        // only names the channel count and the window length.
+        let [batch_size, seq_len, channels] = x.shape.dims::<3>();
+        let [_, kernel_size] = weight.shape.dims::<2>();
         (
-            TensorSpec::new(Shape::from([seq_len * channels]), DType::F32),
-            TensorSpec::new(Shape::from([channels * (kernel_size - 1)]), DType::F32),
+            TensorSpec::new(Shape::from([batch_size * seq_len * channels]), DType::F32),
+            TensorSpec::new(Shape::from([batch_size * channels * (kernel_size - 1)]), DType::F32),
         )
     })]
     fn short_conv(
@@ -911,6 +978,17 @@ pub trait CustomKernels: Backend {
         window: FloatTensor<Self>,
         weight: FloatTensor<Self>,
     ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    /// `exp(log_sigmoid(b) - log_sigmoid(b + d))` in one launch. See [`log_sigmoid_pair_kernel`].
+    ///
+    /// `beta_raw` and `rda_delta` are the same shape, and the output is their elementwise ratio.
+    #[fusion(meta=|_beta_raw: &TensorSpec, _rda_delta: &TensorSpec| {
+        TensorSpec::new(Shape::from([_beta_raw.shape.num_elements()]), DType::F32)
+    })]
+    fn log_sigmoid_pair(
+        beta_raw: FloatTensor<Self>,
+        rda_delta: FloatTensor<Self>,
+    ) -> FloatTensor<Self>;
 
     #[fusion(meta=|_stream: &TensorSpec, _h_pre: &TensorSpec, weight: &TensorSpec, _eps: &TensorSpec| {
         // `h_pre` is `[N, n]`, so its row count is N and the norm weight's length is C. The
@@ -946,6 +1024,25 @@ pub trait CustomKernels: Backend {
         h_post: FloatTensor<Self>,
         branch_out: FloatTensor<Self>,
     ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    /// The Raon_mHC Helmert chart. See [`mhc_chart_kernel`].
+    ///
+    /// `z` is `[N, (n-1)^2]` and `chart_base` is `[n, n]`, so `n` is recovered as the square root
+    /// of the base's element count and `N` as `z`'s element count over the residual width.
+    #[fusion(meta=|_z: &TensorSpec, _alpha_z: &TensorSpec, b_z: &TensorSpec, _helmert: &TensorSpec, chart_base: &TensorSpec, _eta: &TensorSpec| {
+        let n_mix = b_z.shape.num_elements();
+        let rows = _z.shape.num_elements() / n_mix;
+        let n = chart_base.shape.dims::<2>()[0];
+        TensorSpec::new(Shape::from([rows, n * n]), DType::F32)
+    })]
+    fn mhc_chart(
+        z: FloatTensor<Self>,
+        alpha_z: FloatTensor<Self>,
+        b_z: FloatTensor<Self>,
+        helmert: FloatTensor<Self>,
+        chart_base: FloatTensor<Self>,
+        eta: FloatTensor<Self>,
+    ) -> FloatTensor<Self>;
 
     #[fusion(meta=|stream: &TensorSpec, weight: &TensorSpec, _alpha_pre: &TensorSpec, _alpha_post: &TensorSpec, _b_pre: &TensorSpec, _b_post: &TensorSpec, _post_factor: &TensorSpec, _eps: &TensorSpec| {
         // One spec per output, in declaration order: `h_pre [rows, n]`, `h_post [rows, n]` and
@@ -992,6 +1089,10 @@ pub trait CustomKernels: Backend {
         embeddings: QuantizedTensor<Self>,
     ) -> FloatTensor<Self>;
 
+    /// The Q4F lm_head over a whole sequence of rows, reading the packed weight directly.
+    ///
+    /// `hidden_states` is `[rows * dim]` flattened and the output is `[rows * vocab_size]`.
+    /// See [`q4_lm_head_rows_kernel`] for why this exists rather than a dequantized matmul.
     #[fusion(meta = |logits: &TensorSpec| {
         let [vocab_size] = logits.shape.dims::<1>();
         (TensorSpec::new(Shape::from([vocab_size / 8]), DType::F32), TensorSpec::new(Shape::from([vocab_size / 8]), DType::I32))
@@ -1285,6 +1386,45 @@ impl CustomKernels for CubeBackend {
     /// `quantized_handles` splits the buffer into a values handle and a scale handle whatever
     /// the scheme, so a `per_tensor` weight arrives as a `[1]` scale and the kernel reads it as
     /// one float rather than indexing per block.
+    /// Two **per-tensor** Q4F GEMVs with one shared activation, as one launch.
+    ///
+    /// Both weights carry the same `[in_dim, out_dim]` shape, and each brings its own scale, so
+    /// the two halves of the output are scaled by their own and the result matches two separate
+    /// `q4_gemv_per_tensor` calls exactly.
+    fn q4_gemv_pair_per_tensor(
+        hidden_states: FloatTensor<Self>,
+        w_a: QuantizedTensor<Self>,
+        w_b: QuantizedTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let (values_a, scales_a) = w_a.quantized_handles().expect("w_a must be QFloat");
+        let (values_b, scales_b) = w_b.quantized_handles().expect("w_b must be QFloat");
+        let client = values_a.client.clone();
+        let device = values_a.device.clone();
+
+        let [in_dim, out_dim] = w_a.shape().dims::<2>();
+        // One thread per output unit across both halves: `2 * out_dim` of them, which for the
+        // RDA head projections is 32 — one small cube, and one read of the shared activation.
+        let output = Self::float_empty(Shape::from([2 * out_dim]), &device, FloatDType::F32);
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static(((2 * out_dim) as u32).div_ceil(cube_dim.x), 1, 1);
+
+        q4_gemv_pair_per_tensor_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            hidden_states.into_tensor_arg(),
+            values_a.into_tensor_arg(),
+            scales_a.into_tensor_arg(),
+            values_b.into_tensor_arg(),
+            scales_b.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            in_dim,
+            out_dim,
+        );
+
+        output
+    }
+
     fn q4_gemv_per_tensor(
         hidden_states: FloatTensor<Self>,
         weights: QuantizedTensor<Self>,
@@ -1482,6 +1622,35 @@ impl CustomKernels for CubeBackend {
         output
     }
 
+    /// `exp(log_sigmoid(b) - log_sigmoid(b + d))` in one launch. See [`log_sigmoid_pair_kernel`].
+    ///
+    /// Both inputs carry the same element count, so the output is one flat tensor of that size.
+    fn log_sigmoid_pair(
+        beta_raw: FloatTensor<Self>,
+        rda_delta: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let client = beta_raw.client.clone();
+        let device = beta_raw.device.clone();
+        let n = beta_raw.shape().num_elements();
+
+        let output = Self::float_empty(Shape::from([n]), &device, FloatDType::F32);
+
+        // One thread per element: 16 of them per decode token, so this is one small cube.
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static((n as u32).div_ceil(cube_dim.x), 1, 1);
+
+        log_sigmoid_pair_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            beta_raw.into_tensor_arg(),
+            rda_delta.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+        );
+
+        output
+    }
+
     fn short_conv(
         x: FloatTensor<Self>,
         window: FloatTensor<Self>,
@@ -1490,28 +1659,28 @@ impl CustomKernels for CubeBackend {
         let client = x.client.clone();
         let device = x.device.clone();
 
-        // `weight` is `[channels, K]`; the activation's element count over that channel axis is
-        // the sequence length. The new window is `[channels, K-1]` whatever the step count.
-        let [channels, kernel_size] = weight.shape().dims::<2>();
-        let seq_len = x.shape().num_elements() / channels;
+        // `x` is `[B, T, channels]` and `window` is `[B, channels, K-1]`: both carry the batch
+        // axis, so it is divided out rather than folded into the sequence length. `weight` is
+        // `[channels, K]`; the new window is `[B, channels, K-1]` whatever the step count.
+        let [batch_size, seq_len, channels] = x.shape().dims::<3>();
+        let [_, kernel_size] = weight.shape().dims::<2>();
 
-        // Both outputs are declared 1-D in the fusion metadata and read flat by the kernel,
-        // so they are allocated 1-D too: a 2-D allocation against a 1-D spec leaves the kernel
-        // writing a view whose second row the reshape then drops.
+        // The outputs are allocated flat: the kernel writes `out[t * channels + channel]` and
+        // `new_window[slot * channels + channel]` row-major, and the wrapper reshapes them.
         let out = Self::float_empty(
-            Shape::from([seq_len * channels]),
+            Shape::from([batch_size * seq_len * channels]),
             &device,
             FloatDType::F32,
         );
         let new_window = Self::float_empty(
-            Shape::from([channels * (kernel_size - 1)]),
+            Shape::from([batch_size * channels * (kernel_size - 1)]),
             &device,
             FloatDType::F32,
         );
 
-        // One thread per output position: `T * channels` of them, which for decode is 6144
+        // One thread per output position: `B * T * channels` of them, which for decode is 6144
         // (24 cubes of 256) and for a prefill chunk is the whole `[T, channels]` matrix.
-        let num_units = seq_len * channels;
+        let num_units = batch_size * seq_len * channels;
         let cube_dim = CubeDim::new_3d(256, 1, 1);
         let cube_count = CubeCount::Static((num_units as u32).div_ceil(cube_dim.x), 1, 1);
 
@@ -1524,11 +1693,54 @@ impl CustomKernels for CubeBackend {
             weight.into_tensor_arg(),
             out.clone().into_tensor_arg(),
             new_window.clone().into_tensor_arg(),
+            batch_size,
+            seq_len,
             channels,
             kernel_size,
         );
 
         (out, new_window)
+    }
+
+    fn mhc_chart(
+        z: FloatTensor<Self>,
+        alpha_z: FloatTensor<Self>,
+        b_z: FloatTensor<Self>,
+        helmert: FloatTensor<Self>,
+        chart_base: FloatTensor<Self>,
+        eta: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let client = z.client.clone();
+        let device = z.device.clone();
+
+        // `chart_base` is `[n, n]`, so `n` is its first axis; `b_z` is `[(n-1)^2]`; `z`'s element
+        // count over that residual width is the row count.
+        let [n, _] = chart_base.shape().dims::<2>();
+        let [n_mix] = b_z.shape().dims::<1>();
+        let rows = z.shape().num_elements() / n_mix;
+
+        let out = Self::float_empty(Shape::from([rows, n * n]), &device, FloatDType::F32);
+
+        // One thread per row: each computes all `n * n` chart entries, which for n = 4 is 16.
+        let cube_dim = CubeDim::new_3d(256, 1, 1);
+        let cube_count = CubeCount::Static((rows as u32).div_ceil(cube_dim.x), 1, 1);
+
+        mhc_chart_kernel::launch(
+            &client,
+            cube_count,
+            cube_dim,
+            z.into_tensor_arg(),
+            alpha_z.into_tensor_arg(),
+            b_z.into_tensor_arg(),
+            helmert.into_tensor_arg(),
+            chart_base.into_tensor_arg(),
+            eta.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            n,
+            n_mix,
+        );
+
+        out
     }
 
     /// `RaonMHC::mix` plus the stream sum the graph reads right after, as one launch.
@@ -1829,6 +2041,26 @@ pub fn q4_gemv_partial_sum(
 /// The weights that reach this path are quantized per tensor rather than per 64-wide block, so
 /// they carry a single scale instead of one per block. `q4_gemv_partial_sum` and friends assume
 /// the block layout, which is why this is a separate path rather than a branch inside them.
+/// Two **per-tensor** Q4F GEMVs with one shared activation, as one launch.
+///
+/// The Q4 counterpart of running `q4_gemv_per_tensor` twice over the same `[1, 1, in_dim]`
+/// activation: one kernel, one read of the packed words. `w_a`'s half of the output comes first,
+/// then `w_b`'s, so the caller slices `[0..n]` and `[n..2n]` for the two projections it fuses.
+pub fn q4_gemv_pair_per_tensor(
+    hidden_states: burn::Tensor<3>,
+    w_a: burn::Tensor<2>,
+    w_b: burn::Tensor<2>,
+) -> burn::Tensor<3> {
+    let out = <Dispatch as CustomKernels>::q4_gemv_pair_per_tensor(
+        hidden_states.squeeze_dims::<1>(&[0, 1]).into_dispatch(),
+        w_a.into_dispatch(),
+        w_b.into_dispatch(),
+    );
+    // The kernel writes one flat `[2 * out_dim]` vector; the caller reads it as
+    // `[1, 1, 2 * out_dim]`, which is what a fused GEMV over both weights produces.
+    burn::Tensor::<1>::from_dispatch(out).unsqueeze_dims::<3>(&[0, 1])
+}
+
 pub fn q4_gemv_per_tensor(
     hidden_states: burn::Tensor<3>,
     weights: burn::Tensor<2>,
@@ -2010,24 +2242,37 @@ fn short_conv_kernel(
     weight: &Tensor<f32>,     // [channels, K]
     out: &mut Tensor<f32>,    // [B, T, channels]
     new_window: &mut Tensor<f32>, // [B, channels, K-1]
+    #[comptime] batch_size: usize,
+    #[comptime] seq_len: usize,
     #[comptime] channels: usize,
     #[comptime] kernel_size: usize,
 ) {
     // One thread per output position, the pattern `mhc_mix_sum_kernel` uses. Iterating
     // `seq_len` inside the kernel and taking `T` from `x.len()` proved fragile, and the flat
-    // dispatch covers every `(t, channel)` pair directly.
+    // dispatch covers every `(b, t, channel)` triple directly.
+    //
+    // The flat layout is row-major `[batch, steps, channels]`, so the position decodes into the
+    // batch, the step and the channel, and every read below adds the batch's own stride to the
+    // same row-major `steps * channels + channel` address. The batch axis is part of the address
+    // rather than a separate loop because one thread still owns exactly one output value.
     let pos = ABSOLUTE_POS;
     let out_len = out.len();
-    if pos >= out_len {
+    // The outputs are `[batch_size, seq_len, channels]`, so the two flat shapes are the same
+    // product; asserting the expectation keeps the derived addresses below honest.
+    if pos >= out_len || out_len != batch_size * seq_len * channels {
         terminate!()
     }
-    // Row-major `[steps, channels]`: the position decodes into the step and the channel,
-    // and every read below uses `* channels + channel` in that same row-major order.
-    let steps = out_len / channels;
-    let t = pos / channels;
-    let channel = pos - t * channels;
-    // `new_window` holds `K - 1` slots per channel; its shape gives that directly.
-    let window_len = new_window.len() / channels;
+    let steps = seq_len;
+    let batch_stride = steps * channels;
+    // `[batch, t, channel]` out of the flat position.
+    let (batch, t) = {
+        let rest = pos % batch_stride;
+        (pos / batch_stride, rest / channels)
+    };
+    let channel = pos - batch * batch_stride - t * channels;
+    let base = batch * batch_stride;
+    // `new_window` holds `K - 1` slots per channel per batch.
+    let window_len = kernel_size - 1;
 
     let mut acc = 0.0f32;
     #[unroll]
@@ -2036,35 +2281,71 @@ fn short_conv_kernel(
         // tap 0 the oldest. `offset` is signed so a negative one names the cached window.
         let offset = t as i32 - (kernel_size as i32 - 1) + k as i32;
         let value = if offset >= 0 {
-            x[offset as usize * channels + channel]
+            x[base + offset as usize * channels + channel]
         } else {
             // Before the sequence's first token the window holds the earlier raw samples, oldest
             // first, so tap `k` of the first step reads window slot `K - 1 + offset`.
-            window[((kernel_size as i32 - 1) + offset) as usize * channels + channel]
+            window[batch * channels * window_len + channel * window_len + ((kernel_size as i32 - 1) + offset) as usize]
         };
         acc += value * weight[channel * kernel_size + k];
     }
     // `silu` is `x * sigmoid(x)`; one rounding, in registers.
     out[pos] = acc * (1.0f32 / (1.0f32 + (-acc).exp()));
 
-    // The new window is the `K-1` raw samples that precede the *next* token, oldest first: the
-    // tail of `x` when the sequence reaches back far enough, the old window otherwise. For the
-    // decode step (`T == 1`) that is the whole window shifted left by one plus this token.
-    // Thread 0 of each `(window slot, channel)` writes it, so only the first `steps` positions
-    // participate; the rest skip rather than duplicate the write.
-    if t < window_len {
-        let i = t;
-        // Sample `window_len - i` steps before the end of the (window ++ x) sequence.
-        let back_from_end = window_len - i;
-        let total = window_len + steps;
-        let from_start = total - back_from_end;
-        let value = if from_start < window_len {
-            window[from_start * channels + channel]
-        } else {
-            x[(from_start - window_len) * channels + channel]
-        };
-        new_window[i * channels + channel] = value;
+    // The new window is the `K-1` raw samples that precede the *next* token, oldest first. They
+    // are the last `K-1` elements of the reference's `(window ++ x)` sequence, so a slot whose
+    // source index is still inside the window is copied from it and the ones past its end come
+    // from `x` — for a decode step (`T == 1`) that is `[window[1..K-1], this token]`, all three
+    // slots being written by the first thread of each channel rather than one per step.
+    //
+    // It is written in the same `[B, channels, K-1]` layout the cache and the reference use, so
+    // its address is `channel * window_len + slot`.
+    if t == 0 {
+        #[unroll]
+        for i in 0..window_len {
+            // Sample `window_len - i` steps before the end of the (window ++ x) sequence.
+            let back_from_end = window_len - i;
+            let total = window_len + steps;
+            let from_start = total - back_from_end;
+            let value = if from_start < window_len {
+                window[batch * channels * window_len + channel * window_len + from_start]
+            } else {
+                x[base + (from_start - window_len) * channels + channel]
+            };
+            new_window[batch * channels * window_len + channel * window_len + i] = value;
+        }
     }
+}
+
+/// `exp(log_sigmoid(b) - log_sigmoid(b + d))`, the RDA write/erase ratio, in one launch.
+///
+/// The reference computes it as two separate `log_sigmoid` calls, a subtract and an `exp` — four
+/// device ops over a `[B, T, n_heads]` tensor per RDA layer, for 16 numbers per token. Written in
+/// registers it is one launch, on the identity the CUDA `gated_delta_net` kernels also use:
+/// `log_sigmoid(x) = -softplus(-x)`, so the log-ratio `log_sigmoid(b) - log_sigmoid(b + d)` is
+/// `softplus(-(b + d)) - softplus(-b)` and the outer `exp` turns it back into
+/// `sigmoid(b + d) / sigmoid(b)`.
+///
+/// `softplus` is taken in its stable form `max(0, z) + log1p(exp(-|z|))`, so both calls stay in
+/// registers without the two `log_sigmoid` launches they replace.
+#[cube(launch)]
+fn log_sigmoid_pair_kernel(
+    beta_raw: &Tensor<f32>,   // [N]
+    rda_delta: &Tensor<f32>,  // [N]
+    out: &mut Tensor<f32>,    // [N]
+) {
+    let pos = ABSOLUTE_POS;
+    if pos >= out.len() {
+        terminate!()
+    }
+    // `log_sigmoid(x) = -softplus(-x)`, so the log-ratio of the two gates is the difference of the
+    // softpluses of their *negated* arguments. Both are taken in the stable form
+    // `max(0, z) + log1p(exp(-|z|))`, so neither overflows for any gate value.
+    let b = -beta_raw[pos];
+    let bd = -(beta_raw[pos] + rda_delta[pos]);
+    let sp_erase = bd.max(0.0f32) + (1.0f32 + (-bd.abs()).exp()).ln();
+    let sp_write = b.max(0.0f32) + (1.0f32 + (-b.abs()).exp()).ln();
+    out[pos] = (sp_erase - sp_write).exp();
 }
 
 /// The q|k|v depthwise short convolution and its window update, in one launch.
@@ -2077,6 +2358,27 @@ fn short_conv_kernel(
 /// `x` is `[B, T, 3 * proj_size]`, `window` the previous raw `[B, channels, K-1]` (zeros when the
 /// cache is cold) and `weight` the three conv weights already concatenated along the channel axis,
 /// `[channels, K]`. Returns `(silu(conv(x)) [B, T, channels], new_window [B, channels, K-1])`.
+/// The RDA write/erase ratio `exp(log_sigmoid(b) - log_sigmoid(b + d))`, in one launch.
+///
+/// Replaces the reference's two `log_sigmoid` calls, their subtract and the `exp`: four device ops
+/// over a `[B, T, n_heads]` tensor — 16 numbers per decode token — inside the RDA layer.
+///
+/// Both inputs are rank-2 `[B, T * n_heads]` or any shape with the same element count, and the
+/// output has that element count flattened to `[1]`, which the caller reshapes.
+pub fn log_sigmoid_pair(
+    beta_raw: burn::Tensor<2>,
+    rda_delta: burn::Tensor<2>,
+) -> burn::Tensor<2> {
+    let shape = beta_raw.dims();
+    let out = <Dispatch as CustomKernels>::log_sigmoid_pair(
+        beta_raw.into_dispatch(),
+        rda_delta.into_dispatch(),
+    );
+    // The kernel reads and writes one flat axis, so the buffer is read back as a vector and
+    // reshaped to the inputs' own `[B, T * n_heads]` shape.
+    burn::Tensor::<1>::from_dispatch(out).reshape(shape)
+}
+
 pub fn short_conv(
     x: burn::Tensor<3>,
     window: burn::Tensor<3>,
@@ -2089,15 +2391,132 @@ pub fn short_conv(
         window.into_dispatch(),
         weight.into_dispatch(),
     );
+    // `short_conv_kernel` writes `out[t * channels + channel]` — a row-major
+    // `[seq_len, channels]` buffer — and `new_window[channel * (K - 1) + slot]`, the reference's
+    // own `[channels, K-1]` layout, so both buffers reshape straight into place with no transpose.
     (
-        // The kernel writes its flat output in channel-major order, so the buffer is read back
-        // as `[channels, seq_len]` and transposed into the reference's `[B, T, channels]`.
-        burn::Tensor::<3>::from_dispatch(out)
-            .reshape([channels, seq_len])
-            .swap_dims(0, 1)
-            .reshape([batch_size, seq_len, channels]),
-        // The window is written row-major as `[channels, K-1]`, so it reshapes directly.
+        burn::Tensor::<3>::from_dispatch(out).reshape([batch_size, seq_len, channels]),
         burn::Tensor::<3>::from_dispatch(new_window)
             .reshape([batch_size, channels, kernel_size - 1]),
     )
+}
+
+/// The Raon_mHC Helmert chart, in one launch.
+///
+/// The reference computes, per mHC site and per token:
+/// `t_z = z * alpha_z + b_z`, `E = Q t_z Q^T`, `rho = max(0, max(-E / B))`,
+/// `phi = B + E / (1 + rho)`, `H = (1 - gamma) I + gamma phi`.
+///
+/// Burn issues that as two batched matmuls over `[N, n, n-1]` / `[N, n-1, n-1]` plus a division,
+/// a negation, a two-axis `max_dims`, a `clamp_min`, another division, an add and a multiply by
+/// `gamma` — about eight kernels over `[N, 4, 4]` tensors, i.e. over 64 numbers. Profiling put
+/// 21.2% of the steady-state decode pass in exactly those eight launches, twice per layer per
+/// token across 24 layers.
+///
+/// One thread per row computes all `n * n` outputs. `E` is small enough to be recomputed rather
+/// than staged: the first pass reduces `rho` over every `(i, j)` and the second writes `phi` and
+/// `H`, each recomputing that entry's `sum_{a,b} Q[i,a] t_z[a,b] Q[j,b]`. That is 16 entries of
+/// 9 multiply-adds twice over — 288 flops per row, against eight device launches saved.
+///
+/// `z` is `[N, (n-1)^2]`, `alpha_z` `[1]`, `b_z` `[(n-1)^2]`, `helmert` the `[n, n-1]` orthonormal
+/// `Q`, `chart_base` the `[n, n]` manifold base `B` and `eta` the `[1]` scalar whose sigmoid is
+/// `gamma`; `out` is `[N, n*n]`, row-major over the rows.
+#[cube(launch)]
+fn mhc_chart_kernel(
+    z: &Tensor<f32>,          // [N, (n-1)^2] — the residual half of the routing contraction
+    alpha_z: &Tensor<f32>,    // [1]
+    b_z: &Tensor<f32>,        // [(n-1)^2]
+    helmert: &Tensor<f32>,    // [n, (n-1)]  — the orthonormal Q
+    chart_base: &Tensor<f32>, // [n, n]      — the manifold base B
+    eta: &Tensor<f32>,        // [1]
+    out: &mut Tensor<f32>,    // [N, n*n]
+    #[comptime] n: usize,
+    #[comptime] n_mix: usize,
+) {
+    let pos = ABSOLUTE_POS;
+    let rows = out.len() / (n * n);
+    if pos >= rows {
+        terminate!()
+    }
+    // The Helmert coordinates live in an `(n-1) x (n-1)` block, so `m` names that inner
+    // width. `t_z` is `z * alpha_z + b_z`, indexed `a * m + b`, and is inlined at both uses below
+    // because CubeCL's parser accepts no closure bindings with an explicit result type.
+    let m = n - 1;
+
+    // Pass 1: `rho = max(0, max_{i,j} -E[i,j] / B[i,j])`. Every entry of `E` is recomputed rather
+    // than staged, which keeps the kernel free of shared memory and of any array sizing that
+    // depends on `n`.
+    let mut rho = 0.0f32;
+    #[unroll]
+    for i in 0..n {
+        #[unroll]
+        for j in 0..n {
+            let mut e = 0.0f32;
+            #[unroll]
+            for a in 0..m {
+                #[unroll]
+                for b in 0..m {
+                    let idx = a * m + b;
+                    let tap = z[pos * n_mix + idx] * alpha_z[0] + b_z[idx];
+                    e += helmert[i * m + a] * tap * helmert[j * m + b];
+                }
+            }
+            let ratio = -e / chart_base[i * n + j];
+            if ratio > rho {
+                rho = ratio;
+            }
+        }
+    }
+
+    // `gamma = sigmoid(eta)` and `1 - gamma` for the identity term, both in registers.
+    let gamma = 1.0f32 / (1.0f32 + (-eta[0]).exp());
+    let one_minus_gamma = 1.0f32 - gamma;
+
+    // Pass 2: `phi = B + E / (1 + rho)`, then `H = (1 - gamma) I + gamma phi`.
+    #[unroll]
+    for i in 0..n {
+        #[unroll]
+        for j in 0..n {
+            let mut e = 0.0f32;
+            #[unroll]
+            for a in 0..m {
+                #[unroll]
+                for b in 0..m {
+                    let idx = a * m + b;
+                    let tap = z[pos * n_mix + idx] * alpha_z[0] + b_z[idx];
+                    e += helmert[i * m + a] * tap * helmert[j * m + b];
+                }
+            }
+            let phi = chart_base[i * n + j] + e / (rho + 1.0f32);
+            let eye = if i == j { 1.0f32 } else { 0.0f32 };
+            out[pos * n * n + i * n + j] = eye * one_minus_gamma + phi * gamma;
+        }
+    }
+}
+
+/// The Raon_mHC Helmert chart, in one launch.
+///
+/// `z` is the residual half of the routing contraction, `[rows, (n-1)^2]`; `helmert` is the
+/// orthonormal `Q`, `chart_base` the manifold base `B` and `eta` the scalar behind `gamma`.
+/// Returns `h_res [rows, n*n]`, the closed-form replacement for `E = Q t_z Q^T`, `rho`, `phi`
+/// and `H`.
+pub fn mhc_chart(
+    z: burn::Tensor<2>,
+    alpha_z: burn::Tensor<1>,
+    b_z: burn::Tensor<1>,
+    helmert: burn::Tensor<2>,
+    chart_base: burn::Tensor<2>,
+    eta: burn::Tensor<1>,
+) -> burn::Tensor<3> {
+    let rows = z.dims()[0];
+    let n = chart_base.dims()[0];
+    let h_res = <Dispatch as CustomKernels>::mhc_chart(
+        z.into_dispatch(),
+        alpha_z.into_dispatch(),
+        b_z.into_dispatch(),
+        helmert.into_dispatch(),
+        chart_base.into_dispatch(),
+        eta.into_dispatch(),
+    );
+    burn::Tensor::<3>::from_dispatch(h_res).reshape([rows, n, n])
 }
