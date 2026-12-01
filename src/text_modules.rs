@@ -1014,6 +1014,63 @@ impl RaonMLA {
         let [batch_size, seq_len, _] = hidden_states.dims();
         let gemv = |x: Tensor<3>, weight: Tensor<2>| linear_fwd(x, weight, seq_len);
 
+        let has_kv = cache.as_ref().is_some_and(|c| {
+            c.key_states[self.layer_idx].is_some() && c.value_states[self.layer_idx].is_some()
+        });
+
+        if batch_size == 1 && seq_len == 1 && has_kv {
+            let q_raw = gemv(hidden_states.clone(), self.q_a_proj.weight.val());
+            let kv_full = gemv(hidden_states.clone(), self.kv_a_proj_with_mqa.weight.val());
+
+            let (q_lat, kv_lat) = kernels::mla_dual_rmsnorm(
+                q_raw,
+                kv_full.clone(),
+                self.q_a_layernorm.weight.val(),
+                self.kv_a_layernorm.weight.val(),
+                self.q_a_layernorm.eps as f32,
+                self.kv_a_layernorm.eps as f32,
+            );
+
+            // [B, T, H, q_head_dim]
+            let q = gemv(q_lat, self.q_b_proj.weight.val());
+            // [B, T, H, qk_nope + v_dim]
+            let kv_b_out = gemv(kv_lat, self.kv_b_proj.weight.val());
+
+            let c = cache.unwrap();
+            let prev_k = c.key_states[self.layer_idx].take().unwrap();
+            let prev_v = c.value_states[self.layer_idx].take().unwrap();
+
+            // key = [k_nope | k_pe]: the rope channels are shared, never rotated.
+            let (next_k, next_v) = kernels::mla_kv_append(
+                kv_b_out,
+                kv_full,
+                prev_k,
+                prev_v,
+                self.kv_lora_rank,
+                self.qk_nope,
+                self.qk_pe,
+                self.v_dim,
+            );
+
+            let gate = self
+                .g_proj
+                .as_ref()
+                .map(|g| gemv(hidden_states, g.weight.val()));
+
+            let context = kernels::mla_decode_attn_gate(
+                q,
+                next_k.clone(),
+                next_v.clone(),
+                gate,
+                self.softmax_scale,
+            );
+
+            c.key_states[self.layer_idx] = Some(next_k);
+            c.value_states[self.layer_idx] = Some(next_v);
+
+            return gemv(context, self.o_proj.weight.val());
+        }
+
         let q_lat = self
             .q_a_layernorm
             .forward(gemv(hidden_states.clone(), self.q_a_proj.weight.val()));
@@ -1088,6 +1145,7 @@ impl RaonMLA {
         gemv(context, self.o_proj.weight.val())
     }
 }
+
 
 impl RaonMLA {
     /// The layer's projectable weights.

@@ -11,6 +11,301 @@ use burn::{
 use cubecl::prelude::*;
 
 // Public wrappers in `src/kernels.rs`:
+#[allow(clippy::too_many_arguments)]
+pub fn mla_dual_rmsnorm(
+    q_raw: burn::Tensor<3>,
+    kv_full: burn::Tensor<3>,
+    q_norm_w: burn::Tensor<1>,
+    kv_norm_w: burn::Tensor<1>,
+    q_eps: f32,
+    kv_eps: f32,
+) -> (burn::Tensor<3>, burn::Tensor<3>) {
+    let q_rank = q_raw.dims()[2];
+    let kv_rank = kv_norm_w.dims()[0];
+    let kv_total = kv_full.dims()[2];
+    let (q_lat, kv_lat) = <Dispatch as CustomKernels>::mla_dual_rmsnorm(
+        q_raw.reshape([q_rank]).into_dispatch(),
+        kv_full.reshape([kv_total]).into_dispatch(),
+        q_norm_w.into_dispatch(),
+        kv_norm_w.into_dispatch(),
+        q_eps,
+        kv_eps,
+        q_rank,
+        kv_rank,
+    );
+    (
+        burn::Tensor::<3>::from_dispatch(q_lat),
+        burn::Tensor::<3>::from_dispatch(kv_lat),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mla_kv_append(
+    kv_b_out: burn::Tensor<3>,
+    kv_full: burn::Tensor<3>,
+    prev_k: burn::Tensor<4>,
+    prev_v: burn::Tensor<4>,
+    kv_lora_rank: usize,
+    qk_nope: usize,
+    qk_pe: usize,
+    v_dim: usize,
+) -> (burn::Tensor<4>, burn::Tensor<4>) {
+    let kv_b_len = kv_b_out.dims()[2];
+    let kv_total = kv_full.dims()[2];
+    let (next_k, next_v) = <Dispatch as CustomKernels>::mla_kv_append(
+        kv_b_out.reshape([kv_b_len]).into_dispatch(),
+        kv_full.reshape([kv_total]).into_dispatch(),
+        prev_k.into_dispatch(),
+        prev_v.into_dispatch(),
+        kv_lora_rank,
+        qk_nope,
+        qk_pe,
+        v_dim,
+    );
+    (
+        burn::Tensor::<4>::from_dispatch(next_k),
+        burn::Tensor::<4>::from_dispatch(next_v),
+    )
+}
+
+pub fn mla_decode_attn_gate(
+    q: burn::Tensor<3>,
+    k_cache: burn::Tensor<4>,
+    v_cache: burn::Tensor<4>,
+    gate: Option<burn::Tensor<3>>,
+    softmax_scale: f32,
+) -> burn::Tensor<3> {
+    let q_len = q.dims()[2];
+    let (gate_tensor, has_gate) = match gate {
+        Some(g) => {
+            let g_len = g.dims()[2];
+            (g.reshape([g_len]), 1usize)
+        }
+        None => (burn::Tensor::<1>::zeros([1], &q.device()), 0usize),
+    };
+    let out = <Dispatch as CustomKernels>::mla_decode_attn_gate(
+        q.reshape([q_len]).into_dispatch(),
+        k_cache.into_dispatch(),
+        v_cache.into_dispatch(),
+        gate_tensor.into_dispatch(),
+        softmax_scale,
+        has_gate,
+    );
+    burn::Tensor::<3>::from_dispatch(out)
+}
+
+
+
+#[cube(launch)]
+fn mla_dual_rmsnorm_kernel(
+    q_raw: &Tensor<f32>,         // [q_rank]
+    kv_full: &Tensor<f32>,       // [kv_lora_rank + qk_pe]
+    q_norm_w: &Tensor<f32>,      // [q_rank]
+    kv_norm_w: &Tensor<f32>,     // [kv_lora_rank]
+    q_lat_out: &mut Tensor<f32>, // [1, 1, q_rank]
+    kv_lat_out: &mut Tensor<f32>,// [1, 1, kv_lora_rank]
+    q_eps: f32,
+    kv_eps: f32,
+    #[comptime] q_rank: usize,
+    #[comptime] kv_rank: usize,
+) {
+    let tid = usize::cast_from(UNIT_POS);
+    let zero = 0usize;
+    let mut smem = Shared::<[f32]>::new_slice(512usize);
+
+    let mut q_sq = 0.0f32;
+    let mut i = tid;
+    while i < q_rank {
+        let v = q_raw[i];
+        q_sq += v * v;
+        i += 256;
+    }
+
+    let mut kv_sq = 0.0f32;
+    let mut j = tid;
+    while j < kv_rank {
+        let v = kv_full[j];
+        kv_sq += v * v;
+        j += 256;
+    }
+
+    smem[tid] = q_sq;
+    smem[256 + tid] = kv_sq;
+    sync_cube();
+
+    let mut stride = 128usize;
+    while stride > 0 {
+        if tid < stride {
+            smem[tid] = smem[tid] + smem[tid + stride];
+            smem[256 + tid] = smem[256 + tid] + smem[256 + tid + stride];
+        }
+        sync_cube();
+        stride = stride / 2;
+    }
+
+    let inv_q = 1.0f32 / f32::sqrt(smem[zero] / f32::cast_from(q_rank) + q_eps);
+    let inv_kv = 1.0f32 / f32::sqrt(smem[256 + zero] / f32::cast_from(kv_rank) + kv_eps);
+    sync_cube();
+
+    let mut i2 = tid;
+    while i2 < q_rank {
+        q_lat_out[i2] = q_raw[i2] * inv_q * q_norm_w[i2];
+        i2 += 256;
+    }
+    let mut j2 = tid;
+    while j2 < kv_rank {
+        kv_lat_out[j2] = kv_full[j2] * inv_kv * kv_norm_w[j2];
+        j2 += 256;
+    }
+}
+
+#[cube(launch)]
+fn mla_kv_append_kernel(
+    kv_b_out: &Tensor<f32>,    // [num_heads * (qk_nope + v_dim)]
+    kv_full: &Tensor<f32>,     // [kv_lora_rank + qk_pe] (k_pe at kv_lora_rank..)
+    prev_k: &Tensor<f32>,      // [1, num_heads, prev_len, q_head_dim]
+    prev_v: &Tensor<f32>,      // [1, num_heads, prev_len, v_dim]
+    next_k: &mut Tensor<f32>,  // [1, num_heads, prev_len + 1, q_head_dim]
+    next_v: &mut Tensor<f32>,  // [1, num_heads, prev_len + 1, v_dim]
+    prev_len: usize,
+    #[comptime] kv_lora_rank: usize,
+    #[comptime] qk_nope: usize,
+    #[comptime] qk_pe: usize,
+    #[comptime] v_dim: usize,
+) {
+    // 1 workgroup per head (`CubeCount::Static(num_heads, 1, 1)`), 256 threads
+    let h = usize::cast_from(CUBE_POS_X);
+    let tid = usize::cast_from(UNIT_POS);
+    let q_head_dim = qk_nope + qk_pe;
+    let new_len = prev_len + 1;
+
+    let pk_s1 = prev_k.stride(1);
+    let pk_s2 = prev_k.stride(2);
+    let pv_s1 = prev_v.stride(1);
+    let pv_s2 = prev_v.stride(2);
+
+    // 1. Copy previous K & V tokens for head `h`
+    let total_prev_k = prev_len * q_head_dim;
+    let mut idx = tid;
+    while idx < total_prev_k {
+        let t = idx / q_head_dim;
+        let d = idx % q_head_dim;
+        next_k[(h * new_len + t) * q_head_dim + d] = prev_k[h * pk_s1 + t * pk_s2 + d];
+        idx += 256;
+    }
+
+    let total_prev_v = prev_len * v_dim;
+    let mut v_idx = tid;
+    while v_idx < total_prev_v {
+        let t = v_idx / v_dim;
+        let d = v_idx % v_dim;
+        next_v[(h * new_len + t) * v_dim + d] = prev_v[h * pv_s1 + t * pv_s2 + d];
+        v_idx += 256;
+    }
+
+    // 2. Append new K = [k_nope | k_pe] and new V at t = prev_len
+    let kvb_base = h * (qk_nope + v_dim);
+    let dst_k_base = (h * new_len + prev_len) * q_head_dim;
+    let dst_v_base = (h * new_len + prev_len) * v_dim;
+
+    let mut d = tid;
+    while d < q_head_dim {
+        let val = if d < qk_nope {
+            kv_b_out[kvb_base + d]
+        } else {
+            kv_full[kv_lora_rank + (d - qk_nope)]
+        };
+        next_k[dst_k_base + d] = val;
+        d += 256;
+    }
+
+    let mut dv = tid;
+    while dv < v_dim {
+        next_v[dst_v_base + dv] = kv_b_out[kvb_base + qk_nope + dv];
+        dv += 256;
+    }
+}
+
+#[cube(launch)]
+fn mla_decode_attn_gate_kernel(
+    q: &Tensor<f32>,           // [num_heads * q_head_dim]
+    k_cache: &Tensor<f32>,     // [1, num_heads, kv_len, q_head_dim]
+    v_cache: &Tensor<f32>,     // [1, num_heads, kv_len, v_dim]
+    gate: &Tensor<f32>,        // [num_heads * v_dim] (ignored if has_gate == 0)
+    out: &mut Tensor<f32>,     // [1, 1, num_heads * v_dim]
+    softmax_scale: f32,
+    kv_len: usize,
+    has_gate: usize,
+    #[comptime] q_head_dim: usize,
+    #[comptime] v_dim: usize,
+) {
+    // 1 workgroup per head (`CubeCount::Static(num_heads, 1, 1)`), 256 threads
+    // Each thread `d` (`tid < v_dim`) maintains online softmax over `t = 0..kv_len`
+    let h = usize::cast_from(CUBE_POS_X);
+    let tid = usize::cast_from(UNIT_POS);
+    let zero = 0usize;
+
+    let mut smem = Shared::<[f32]>::new_slice(256usize);
+    let q_base = h * q_head_dim;
+    let k_head_base = h * kv_len * q_head_dim;
+    let v_head_base = h * kv_len * v_dim;
+
+    let mut m_prev = f32::new(-1.0e30f32);
+
+    let mut l_prev = 0.0f32;
+    let mut acc_v = 0.0f32;
+
+    for t in 0..kv_len {
+        let k_row = k_head_base + t * q_head_dim;
+        let mut partial_dot = 0.0f32;
+        let mut d = tid;
+        while d < q_head_dim {
+            partial_dot += q[q_base + d] * k_cache[k_row + d];
+            d += 256;
+        }
+        smem[tid] = partial_dot;
+        sync_cube();
+
+        let mut stride = 128usize;
+        while stride > 0 {
+            if tid < stride {
+                smem[tid] = smem[tid] + smem[tid + stride];
+            }
+            sync_cube();
+            stride = stride / 2;
+        }
+
+        let score = smem[zero] * softmax_scale;
+        let m_new = if score > m_prev { score } else { m_prev };
+        let exp_prev = f32::exp(m_prev - m_new);
+        let exp_curr = f32::exp(score - m_new);
+        let l_new = l_prev * exp_prev + exp_curr;
+
+        if tid < v_dim {
+            let v_val = v_cache[v_head_base + t * v_dim + tid];
+            acc_v = acc_v * exp_prev + exp_curr * v_val;
+        }
+
+        m_prev = m_new;
+        l_prev = l_new;
+        sync_cube();
+    }
+
+    if tid < v_dim {
+        let out_idx = h * v_dim + tid;
+        let mut res = acc_v / l_prev;
+        if has_gate != 0 {
+            let g = gate[out_idx];
+            let sig_g = 1.0f32 / (1.0f32 + f32::exp(-g));
+            res = res * sig_g;
+        }
+        out[out_idx] = res;
+    }
+}
+
+
+
+// Public wrappers in `src/kernels.rs`:
 pub fn q8_gemv_4way(
     hidden_states: burn::Tensor<3>,
     w0: burn::Tensor<2>,
@@ -1670,6 +1965,86 @@ fn argmax_final(
 /// the scale index is `id * (row_width / 64) + col / 64`.
 #[backend_extension(Cube, Fusion)]
 pub trait CustomKernels: Backend {
+
+        // Inside `pub trait CustomKernels: Backend`:
+    #[fusion(meta=|
+        _q_raw: &TensorSpec,
+        _kv_full: &TensorSpec,
+        _q_norm_w: &TensorSpec,
+        _kv_norm_w: &TensorSpec,
+        _q_eps: &f32,
+        _kv_eps: &f32,
+        q_rank: &usize,
+        kv_rank: &usize,
+    | {
+        (
+            TensorSpec::new(Shape::from([1, 1, *q_rank]), DType::F32),
+            TensorSpec::new(Shape::from([1, 1, *kv_rank]), DType::F32),
+        )
+    })]
+    #[allow(clippy::too_many_arguments)]
+    fn mla_dual_rmsnorm(
+        q_raw: FloatTensor<Self>,
+        kv_full: FloatTensor<Self>,
+        q_norm_w: FloatTensor<Self>,
+        kv_norm_w: FloatTensor<Self>,
+        q_eps: f32,
+        kv_eps: f32,
+        q_rank: usize,
+        kv_rank: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    #[fusion(meta=|
+        _kv_b_out: &TensorSpec,
+        _kv_full: &TensorSpec,
+        prev_k: &TensorSpec,
+        prev_v: &TensorSpec,
+        _kv_lora_rank: &usize,
+        _qk_nope: &usize,
+        _qk_pe: &usize,
+        _v_dim: &usize,
+    | {
+        let [b, h, prev_len, q_head_dim] = prev_k.shape.dims::<4>();
+        let [_, _, _, v_dim] = prev_v.shape.dims::<4>();
+        (
+            TensorSpec::new(Shape::from([b, h, prev_len + 1, q_head_dim]), DType::F32),
+            TensorSpec::new(Shape::from([b, h, prev_len + 1, v_dim]), DType::F32),
+        )
+    })]
+    #[allow(clippy::too_many_arguments)]
+    fn mla_kv_append(
+        kv_b_out: FloatTensor<Self>,
+        kv_full: FloatTensor<Self>,
+        prev_k: FloatTensor<Self>,
+        prev_v: FloatTensor<Self>,
+        kv_lora_rank: usize,
+        qk_nope: usize,
+        qk_pe: usize,
+        v_dim: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    #[fusion(meta=|
+        _q: &TensorSpec,
+        k_cache: &TensorSpec,
+        v_cache: &TensorSpec,
+        _gate: &TensorSpec,
+        _softmax_scale: &f32,
+        _has_gate: &usize,
+    | {
+        let [_, h, _, _] = k_cache.shape.dims::<4>();
+        let [_, _, _, v_dim] = v_cache.shape.dims::<4>();
+        TensorSpec::new(Shape::from([1, 1, h * v_dim]), DType::F32)
+    })]
+    fn mla_decode_attn_gate(
+        q: FloatTensor<Self>,
+        k_cache: FloatTensor<Self>,
+        v_cache: FloatTensor<Self>,
+        gate: FloatTensor<Self>,
+        softmax_scale: f32,
+        has_gate: usize,
+    ) -> FloatTensor<Self>;
+
+
         #[fusion(meta=|
         _hidden_states: &TensorSpec,
         w0: &TensorSpec,
@@ -2026,6 +2401,129 @@ pub trait CustomKernels: Backend {
 }
 
 impl CustomKernels for CubeBackend {
+
+        // Inside `impl CustomKernels for CubeBackend`:
+    #[allow(clippy::too_many_arguments)]
+    fn mla_dual_rmsnorm(
+        q_raw: FloatTensor<Self>,
+        kv_full: FloatTensor<Self>,
+        q_norm_w: FloatTensor<Self>,
+        kv_norm_w: FloatTensor<Self>,
+        q_eps: f32,
+        kv_eps: f32,
+        q_rank: usize,
+        kv_rank: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let client = q_raw.client.clone();
+        let device = q_raw.device.clone();
+
+        let q_lat_out = Self::float_empty(Shape::from([1, 1, q_rank]), &device, FloatDType::F32);
+        let kv_lat_out = Self::float_empty(Shape::from([1, 1, kv_rank]), &device, FloatDType::F32);
+
+        mla_dual_rmsnorm_kernel::launch(
+            &client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_3d(256, 1, 1),
+            q_raw.into_tensor_arg(),
+            kv_full.into_tensor_arg(),
+            q_norm_w.into_tensor_arg(),
+            kv_norm_w.into_tensor_arg(),
+            q_lat_out.clone().into_tensor_arg(),
+            kv_lat_out.clone().into_tensor_arg(),
+            q_eps,
+            kv_eps,
+            q_rank,
+            kv_rank,
+        );
+
+        (q_lat_out, kv_lat_out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mla_kv_append(
+        kv_b_out: FloatTensor<Self>,
+        kv_full: FloatTensor<Self>,
+        prev_k: FloatTensor<Self>,
+        prev_v: FloatTensor<Self>,
+        kv_lora_rank: usize,
+        qk_nope: usize,
+        qk_pe: usize,
+        v_dim: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let client = kv_b_out.client.clone();
+        let device = kv_b_out.device.clone();
+        let [_, num_heads, prev_len, q_head_dim] = prev_k.shape().dims::<4>();
+
+        let next_k = Self::float_empty(
+            Shape::from([1, num_heads, prev_len + 1, q_head_dim]),
+            &device,
+            FloatDType::F32,
+        );
+        let next_v = Self::float_empty(
+            Shape::from([1, num_heads, prev_len + 1, v_dim]),
+            &device,
+            FloatDType::F32,
+        );
+
+        mla_kv_append_kernel::launch(
+            &client,
+            CubeCount::Static(num_heads as u32, 1, 1),
+            CubeDim::new_3d(256, 1, 1),
+            kv_b_out.into_tensor_arg(),
+            kv_full.into_tensor_arg(),
+            prev_k.into_tensor_arg(),
+            prev_v.into_tensor_arg(),
+            next_k.clone().into_tensor_arg(),
+            next_v.clone().into_tensor_arg(),
+            prev_len,
+            kv_lora_rank,
+            qk_nope,
+            qk_pe,
+            v_dim,
+        );
+
+        (next_k, next_v)
+    }
+
+    fn mla_decode_attn_gate(
+        q: FloatTensor<Self>,
+        k_cache: FloatTensor<Self>,
+        v_cache: FloatTensor<Self>,
+        gate: FloatTensor<Self>,
+        softmax_scale: f32,
+        has_gate: usize,
+    ) -> FloatTensor<Self> {
+        let client = q.client.clone();
+        let device = q.device.clone();
+        let [_, num_heads, kv_len, q_head_dim] = k_cache.shape().dims::<4>();
+        let [_, _, _, v_dim] = v_cache.shape().dims::<4>();
+
+        let out = Self::float_empty(
+            Shape::from([1, 1, num_heads * v_dim]),
+            &device,
+            FloatDType::F32,
+        );
+
+        mla_decode_attn_gate_kernel::launch(
+            &client,
+            CubeCount::Static(num_heads as u32, 1, 1),
+            CubeDim::new_3d(256, 1, 1),
+            q.into_tensor_arg(),
+            k_cache.into_tensor_arg(),
+            v_cache.into_tensor_arg(),
+            gate.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            softmax_scale,
+            kv_len,
+            has_gate,
+            q_head_dim,
+            v_dim,
+        );
+
+        out
+    }
+
+
            fn q8_gemv_4way(
         hidden_states: FloatTensor<Self>,
         w0: QuantizedTensor<Self>,
