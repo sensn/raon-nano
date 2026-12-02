@@ -40,8 +40,8 @@ struct SamplingConfig {
     temperature: f32,
     top_k: usize,
     top_p: f32,
-   // rep_penalty: f32,
     presence_penalty: f32,
+    think_presence_penalty: f32,
     penalty_window: usize,
 }
 
@@ -55,14 +55,53 @@ fn next_rand_f32(state: &mut u64) -> f32 {
 fn sample_next_token_gpu(
     mut logits: Tensor<1>,
     generated: &[u32],
+    think_end_id: u32,
+    enable_thinking: bool,
     device: &Device,
     rng_state: &mut u64,
     cfg: &SamplingConfig,
 ) -> Tensor<2, Int> {
-    // 1. GPU Additive Presence Penalty (`logits[id] -= presence_penalty` for seen tokens)
-    if !generated.is_empty() && cfg.presence_penalty != 0.0 && cfg.penalty_window > 0 {
+    // Inside `<think>`, use `think_presence_penalty` to prevent verbatim thought loops
+    // without suppressing digits/identifiers; apply full `presence_penalty` after `</think>`.
+    let (penalty_tokens, effective_penalty) = if enable_thinking {
+        match generated.iter().rposition(|&id| id == think_end_id) {
+            Some(pos) => (&generated[pos + 1..], cfg.presence_penalty),
+            None => (generated, cfg.think_presence_penalty),
+        }
+    } else {
+        (generated, cfg.presence_penalty)
+    };
+
+     // 1. GPU Additive Presence + Frequency Penalty (escalates on repeated tokens to prevent loops)
+    if !penalty_tokens.is_empty() && effective_penalty != 0.0 && cfg.penalty_window > 0 {
+        let mut counts: std::collections::HashMap<i32, usize> =
+            std::collections::HashMap::with_capacity(cfg.penalty_window);
+        for &id in penalty_tokens.iter().rev().take(cfg.penalty_window) {
+            *counts.entry(id as i32).or_insert(0) += 1;
+        }
+
+        if !counts.is_empty() {
+            let mut recent_ids = Vec::with_capacity(counts.len());
+            let mut delta_vals = Vec::with_capacity(counts.len());
+            for (id, freq) in counts {
+                recent_ids.push(id);
+                // First occurrence gets `effective_penalty`; each repeat adds `0.5 * effective_penalty`
+                let scale = 1.0 + 0.5 * (freq.saturating_sub(1) as f32);
+                delta_vals.push(-effective_penalty * scale);
+            }
+          //  let count = recent_ids.len();
+            let indices = Tensor::<1, Int>::from_ints(recent_ids.as_slice(), device);
+            let deltas = Tensor::<1>::from_floats(delta_vals.as_slice(), device);
+            logits = logits.scatter(0, indices, deltas, IndexingUpdateOp::Add);
+        }
+    }
+
+    
+       /*
+             // 1. GPU Additive Presence Penalty (`logits[id] -= effective_penalty` for seen tokens)
+    if !penalty_tokens.is_empty() && effective_penalty != 0.0 && cfg.penalty_window > 0 {
         let mut seen = std::collections::HashSet::with_capacity(cfg.penalty_window);
-        let recent_ids: Vec<i32> = generated
+        let recent_ids: Vec<i32> = penalty_tokens
             .iter()
             .rev()
             .take(cfg.penalty_window)
@@ -73,11 +112,11 @@ fn sample_next_token_gpu(
         if !recent_ids.is_empty() {
             let count = recent_ids.len();
             let indices = Tensor::<1, Int>::from_ints(recent_ids.as_slice(), device);
-            let deltas = Tensor::<1>::full([count], -cfg.presence_penalty, device);
+            let deltas = Tensor::<1>::full([count], -effective_penalty, device);
             logits = logits.scatter(0, indices, deltas, IndexingUpdateOp::Add);
         }
     }
-
+*/
     // 2. Fast Greedy Path (uses your custom CubeCL argmax kernel directly on GPU)
     if cfg.temperature <= 0.0 || cfg.top_k == 1 {
         return kernels::argmax(logits).reshape([1, 1]);
@@ -89,6 +128,7 @@ fn sample_next_token_gpu(
     let rand_u01 = next_rand_f32(rng_state);
     kernels::sample_topk_topp(logits, cfg.temperature, cfg.top_p, rand_u01, k).reshape([1, 1])
 }
+
 
 
 /// Commands:
@@ -117,7 +157,7 @@ fn chat() {
 
     println!("raon-1-nano chat - up to {max_output_tokens} new tokens per reply.");
     println!("Commands: /reset (new conversation), /exit (quit)");
-    println!("Sampler:  /params, /temp <f32>, /pres <f32>, /top_p <f32>, /top_k <usize>");
+   println!("Sampler:  /params, /temp <f32>, /pres <f32>, /think_pres <f32>, /top_p <f32>, /top_k <usize>");
     println!("Thinking:  /think");
 
     let system = "You are a helpful assistant.";
@@ -135,11 +175,13 @@ fn chat() {
         top_k: 64,
         top_p: 0.95,
         presence_penalty: 1.5,
-       // rep_penalty: 1.12,
+        think_presence_penalty: 0.85,
         penalty_window: 256,
+
     };
         let mut enable_thinking = true;
-
+                let think_end_id = tokenizer.token_to_id("</think>").unwrap_or(u32::MAX);
+                
     loop {
         let mut line = String::new();
         print!("\nYou > ");
@@ -160,18 +202,21 @@ fn chat() {
                 println!("(conversation reset)");
                 continue;
             }
-                       "/params" => {
+             "/params" => {
                 println!(
-                    "(temp={}, top_k={}, top_p={}, presence_penalty={}, penalty_window={}, thinking={})",
+                    "(temp={}, top_k={}, top_p={}, presence_penalty={}, think_presence_penalty={}, penalty_window={}, thinking={})",
                     sampler.temperature,
                     sampler.top_k,
                     sampler.top_p,
                     sampler.presence_penalty,
+                    sampler.think_presence_penalty,
                     sampler.penalty_window,
                     enable_thinking
                 );
                 continue;
             }
+
+            
             "/think" => {
                 enable_thinking = !enable_thinking;
                 println!("(enable_thinking = {enable_thinking})");
@@ -211,6 +256,19 @@ fn chat() {
                 }
                 continue;
             }
+                        s if s.starts_with("/think_pres ") => {
+                if let Ok(r) = s["/think_pres ".len()..].trim().parse::<f32>() {
+                    sampler.think_presence_penalty = r.max(0.0);
+                    println!(
+                        "(think_presence_penalty = {})",
+                        sampler.think_presence_penalty
+                    );
+                } else {
+                    println!("(invalid float, e.g. /think_pres 0.85)");
+                }
+                continue;
+            }
+
             s if s.starts_with("/top_p ") => {
                 if let Ok(p) = s["/top_p ".len()..].trim().parse::<f32>() {
                     sampler.top_p = p.clamp(0.01, 1.0);
@@ -268,8 +326,15 @@ let turn = if turns == 0 {
       let last_logits = logits
           .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
           .reshape([vocab_size]);
-      let mut next_token =
-          sample_next_token_gpu(last_logits, &[], &device, &mut rng_state, &sampler);
+              let mut next_token = sample_next_token_gpu(
+            last_logits,
+            &[],
+            think_end_id,
+            enable_thinking,
+            &device,
+            &mut rng_state,
+            &sampler,
+        );
 
         // Fold the prefill graph before decoding: the fused kernel keeps its intermediate buffers
         // alive, and the decode step needs room for its own.
@@ -349,6 +414,8 @@ let turn = if turns == 0 {
             next_token = sample_next_token_gpu(
                 logits_1d,
                 &generated,
+                think_end_id,
+                enable_thinking,
                 &device,
                 &mut rng_state,
                 &sampler,
