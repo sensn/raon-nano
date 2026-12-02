@@ -10,6 +10,211 @@ use burn::{
 };
 use cubecl::prelude::*;
 
+// Public wrapper in `src/kernels.rs`:
+pub fn sample_topk_topp(
+    logits: burn::Tensor<1>,
+    temperature: f32,
+    top_p: f32,
+    rand_u01: f32,
+    top_k: usize,
+) -> burn::Tensor<1, burn::tensor::Int> {
+    let idx = <Dispatch as CustomKernels>::sample_topk_topp(
+        logits.into_dispatch(),
+        1.0 / temperature,
+        top_p,
+        rand_u01,
+        top_k,
+    );
+    burn::Tensor::<1, burn::tensor::Int>::from_dispatch(idx)
+}
+
+
+#[cube(launch)]
+fn topk_partial_kernel(
+    logits: &Tensor<f32>,          // [vocab]
+    partial_vals: &mut Tensor<f32>, // [256 * k]
+    partial_ids: &mut Tensor<i32>,  // [256 * k]
+    #[comptime] vocab: usize,
+    #[comptime] k: usize,
+) {
+    let bid = usize::cast_from(CUBE_POS_X);
+    let tid = usize::cast_from(UNIT_POS);
+    let zero = 0usize;
+    let total_threads = 256usize * 256usize;
+
+    let mut smem_val = Shared::<[f32]>::new_slice(256usize);
+    let mut smem_idx = Shared::<[i32]>::new_slice(256usize);
+
+    // Each thread finds its local best across strided grid
+    let mut best_v = f32::new(-1.0e38f32);
+    let mut best_i = i32::new(-1);
+    let mut idx = bid * 256usize + tid;
+    while idx < vocab {
+        let v = logits[idx];
+        if v > best_v {
+            best_v = v;
+            best_i = i32::cast_from(idx);
+        }
+        idx += total_threads;
+    }
+
+    let out_base = bid * k;
+
+    // Extract top-k items from this workgroup's 256 thread-local winners
+    for item in 0..k {
+        smem_val[tid] = best_v;
+        smem_idx[tid] = best_i;
+        sync_cube();
+
+        let mut stride = 128usize;
+        while stride > 0 {
+            if tid < stride {
+                let other_v = smem_val[tid + stride];
+                if other_v > smem_val[tid] {
+                    smem_val[tid] = other_v;
+                    smem_idx[tid] = smem_idx[tid + stride];
+                }
+            }
+            sync_cube();
+            stride = stride / 2;
+        }
+
+        let win_v = smem_val[zero];
+        let win_i = smem_idx[zero];
+        if tid == 0 {
+            partial_vals[out_base + item] = win_v;
+            partial_ids[out_base + item] = win_i;
+        }
+        // Mask out the winning thread's candidate before the next pass
+        if best_i == win_i {
+            best_v = -1.0e38f32;
+            best_i = -1;
+        }
+        sync_cube();
+    }
+}
+
+#[cube(launch)]
+fn topk_topp_sample_kernel(
+    partial_vals: &Tensor<f32>, // [num_candidates]
+    partial_ids: &Tensor<i32>,  // [num_candidates]
+    output: &mut Tensor<i32>,   // [1]
+    inv_temp: f32,
+    top_p: f32,
+    rand_u01: f32,
+    #[comptime] num_candidates: usize,
+    #[comptime] k: usize,
+) {
+    let tid = usize::cast_from(UNIT_POS);
+    let zero = 0usize;
+
+    let mut smem_val = Shared::<[f32]>::new_slice(256usize);
+    let mut smem_idx = Shared::<[i32]>::new_slice(256usize);
+    let mut top_vals = Shared::<[f32]>::new_slice(64usize);
+    let mut top_ids = Shared::<[i32]>::new_slice(64usize);
+
+    let mut picked_mask = u64::new(0i64);
+
+    for item in 0..k {
+        let mut local_v = f32::new(-1.0e38f32);
+        let mut local_i = i32::new(-1);
+        let mut local_slot = usize::new(0i64);
+
+        let mut slot = usize::new(0i64);
+        let mut idx = tid;
+        while idx < num_candidates {
+            let bit = 1u64 << u64::cast_from(slot);
+            if (picked_mask & bit) == 0u64 {
+                let v = partial_vals[idx];
+                if v > local_v {
+                    local_v = v;
+                    local_i = partial_ids[idx];
+                    local_slot = slot;
+                }
+            }
+            idx += 256usize;
+            slot += 1usize;
+        }
+
+        smem_val[tid] = local_v;
+        smem_idx[tid] = local_i;
+        sync_cube();
+
+        let mut stride = 128usize;
+        while stride > 0 {
+            if tid < stride {
+                let other_v = smem_val[tid + stride];
+                if other_v > smem_val[tid] {
+                    smem_val[tid] = other_v;
+                    smem_idx[tid] = smem_idx[tid + stride];
+                }
+            }
+            sync_cube();
+            stride = stride / 2;
+        }
+
+        let win_v = smem_val[zero];
+        let win_i = smem_idx[zero];
+        if tid == 0 {
+            top_vals[item] = win_v;
+            top_ids[item] = win_i;
+        }
+        if local_i == win_i && win_i >= 0 {
+            picked_mask = picked_mask | (1u64 << u64::cast_from(local_slot));
+        }
+        sync_cube();
+    }
+
+    // Thread 0 performs softmax, top-p nucleus cutoff, and multinomial draw on `top_vals[0..k]`
+    if tid == 0 {
+        let max_v = top_vals[zero] * inv_temp;
+        let mut sum_exp = 0.0f32;
+        for i in 0..k {
+            let e = f32::exp(top_vals[i] * inv_temp - max_v);
+            top_vals[i] = e;
+            sum_exp += e;
+        }
+
+        let inv_sum = 1.0f32 / sum_exp;
+        let mut cum_p = 0.0f32;
+        let mut cutoff = usize::cast_from(k);
+
+        let mut found_cut = 0usize;
+        for i in 0..k {
+            let p = top_vals[i] * inv_sum;
+            top_vals[i] = p;
+            if found_cut == 0 {
+                cum_p += p;
+                if top_p < 1.0f32 && cum_p >= top_p {
+                    cutoff = i + 1;
+                    found_cut = 1;
+                }
+            }
+        }
+
+        let mut total_p = 0.0f32;
+        for i in 0..cutoff {
+            total_p += top_vals[i];
+        }
+
+        let mut r = rand_u01 * total_p;
+        let mut chosen = top_ids[zero];
+        let mut picked = 0usize;
+        for i in 0..cutoff {
+            if picked == 0 {
+                r -= top_vals[i];
+                if r <= 0.0f32 {
+                    chosen = top_ids[i];
+                    picked = 1;
+                }
+            }
+        }
+        output[zero] = chosen;
+    }
+}
+
+
+
 // Public wrappers in `src/kernels.rs`:
 #[allow(clippy::too_many_arguments)]
 pub fn mla_dual_rmsnorm(
@@ -1965,6 +2170,25 @@ fn argmax_final(
 /// the scale index is `id * (row_width / 64) + col / 64`.
 #[backend_extension(Cube, Fusion)]
 pub trait CustomKernels: Backend {
+    
+    // Inside `pub trait CustomKernels: Backend`:
+    #[fusion(meta=|
+        _logits: &TensorSpec,
+        _inv_temp: &f32,
+        _top_p: &f32,
+        _rand_u01: &f32,
+        _k: &usize,
+    | {
+        TensorSpec::new(Shape::from([1]), DType::I32)
+    })]
+    fn sample_topk_topp(
+        logits: FloatTensor<Self>,
+        inv_temp: f32,
+        top_p: f32,
+        rand_u01: f32,
+        k: usize,
+    ) -> IntTensor<Self>;
+
 
         // Inside `pub trait CustomKernels: Backend`:
     #[fusion(meta=|
@@ -2401,6 +2625,56 @@ pub trait CustomKernels: Backend {
 }
 
 impl CustomKernels for CubeBackend {
+
+    // Inside `impl CustomKernels for CubeBackend`:
+    fn sample_topk_topp(
+        logits: FloatTensor<Self>,
+        inv_temp: f32,
+        top_p: f32,
+        rand_u01: f32,
+        k: usize,
+    ) -> IntTensor<Self> {
+        let client = logits.client.clone();
+        let device = logits.device.clone();
+        let [vocab] = logits.shape().dims::<1>();
+        let k_clamped = k.clamp(1, 64).min(vocab);
+        let num_blocks = 256usize;
+        let num_candidates = num_blocks * k_clamped;
+
+        let partial_vals =
+            Self::float_empty(Shape::from([num_candidates]), &device, FloatDType::F32);
+        let partial_ids =
+            Self::int_empty(Shape::from([num_candidates]), &device, IntDType::I32);
+        let output = Self::int_empty(Shape::from([1]), &device, IntDType::I32);
+
+        topk_partial_kernel::launch(
+            &client,
+            CubeCount::Static(num_blocks as u32, 1, 1),
+            CubeDim::new_3d(256, 1, 1),
+            logits.into_tensor_arg(),
+            partial_vals.clone().into_tensor_arg(),
+            partial_ids.clone().into_tensor_arg(),
+            vocab,
+            k_clamped,
+        );
+
+        topk_topp_sample_kernel::launch(
+            &client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_3d(256, 1, 1),
+            partial_vals.into_tensor_arg(),
+            partial_ids.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            inv_temp,
+            top_p,
+            rand_u01,
+            num_candidates,
+            k_clamped,
+        );
+
+        output
+    }
+
 
         // Inside `impl CustomKernels for CubeBackend`:
     #[allow(clippy::too_many_arguments)]

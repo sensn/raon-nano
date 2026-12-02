@@ -78,66 +78,18 @@ fn sample_next_token_gpu(
         }
     }
 
-
-       // 2. Fast Greedy Path (uses your custom CubeCL argmax kernel directly on GPU)
+    // 2. Fast Greedy Path (uses your custom CubeCL argmax kernel directly on GPU)
     if cfg.temperature <= 0.0 || cfg.top_k == 1 {
         return kernels::argmax(logits).reshape([1, 1]);
     }
 
-         // 3. GPU Top-K Reduction (shrinks 259k vocab -> 64 items directly on GPU)
+    // 3. Fused GPU Top-K + Top-P + Multinomial Sampler (eliminates 259k CPU/GPU sort)
     let vocab_len = logits.dims()[0];
-    let k = cfg.top_k.max(1).min(vocab_len);
-    let (topk_vals, topk_ids) = logits.topk_with_indices(k, 0);
-
-    // Pull only K floats + K ints (512 bytes) to CPU for temperature scaling & Top-P
-    let vals: Vec<f32> = topk_vals.into_data().try_to_vec::<f32>().unwrap();
-    let ids: Vec<i32> = topk_ids.into_data().try_to_vec::<i32>().unwrap();
-
-    // 4. Temperature Scaling + Softmax over top-K candidates on CPU
-    let inv_temp = 1.0 / cfg.temperature;
-    let scaled_vals: Vec<f32> = vals.iter().map(|&v| v * inv_temp).collect();
-    let max_val = scaled_vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let mut candidates: Vec<(i32, f32)> = ids
-        .into_iter()
-        .zip(scaled_vals.into_iter())
-        .map(|(id, v)| (id, (v - max_val).exp()))
-        .collect();
-
-    let sum_exp: f32 = candidates.iter().map(|(_, p)| *p).sum();
-    for (_, p) in &mut candidates {
-        *p /= sum_exp;
-    }
-
-    // 5. Top-P (Nucleus) Filtering
-
-    candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    if cfg.top_p < 1.0 {
-        let mut cumulative = 0.0;
-        let mut cutoff = candidates.len();
-        for (i, (_, p)) in candidates.iter().enumerate() {
-            cumulative += *p;
-            if cumulative >= cfg.top_p {
-                cutoff = i + 1;
-                break;
-            }
-        }
-        candidates.truncate(cutoff);
-    }
-
-    // 6. Multinomial Draw
-    let total_p: f32 = candidates.iter().map(|(_, p)| *p).sum();
-    let mut r = next_rand_f32(rng_state) * total_p;
-    let mut chosen = candidates[0].0;
-    for (id, p) in candidates {
-        r -= p;
-        if r <= 0.0 {
-            chosen = id;
-            break;
-        }
-    }
-
-    Tensor::<1, Int>::from_ints([chosen].as_slice(), device).unsqueeze_dim::<2>(0)
+    let k = cfg.top_k.clamp(1, 64).min(vocab_len);
+    let rand_u01 = next_rand_f32(rng_state);
+    kernels::sample_topk_topp(logits, cfg.temperature, cfg.top_p, rand_u01, k).reshape([1, 1])
 }
+
 
 /// Commands:
 /// /reset => fresh conversation
