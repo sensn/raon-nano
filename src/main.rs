@@ -84,21 +84,22 @@ fn sample_next_token_gpu(
         return kernels::argmax(logits).reshape([1, 1]);
     }
 
-    // 3. GPU Temperature Scaling + Top-K Reduction (shrinks 259k vocab -> 64 items on GPU)
+         // 3. GPU Top-K Reduction (shrinks 259k vocab -> 64 items directly on GPU)
     let vocab_len = logits.dims()[0];
     let k = cfg.top_k.max(1).min(vocab_len);
-    let scaled = logits.div_scalar(cfg.temperature);
-    let (topk_vals, topk_ids) = scaled.topk_with_indices(k, 0);
+    let (topk_vals, topk_ids) = logits.topk_with_indices(k, 0);
 
-    // Pull only K floats + K ints (512 bytes) to CPU for exact Top-P nucleus sampling
+    // Pull only K floats + K ints (512 bytes) to CPU for temperature scaling & Top-P
     let vals: Vec<f32> = topk_vals.into_data().try_to_vec::<f32>().unwrap();
     let ids: Vec<i32> = topk_ids.into_data().try_to_vec::<i32>().unwrap();
 
-    // 4. Softmax over top-K candidates
-    let max_val = vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    // 4. Temperature Scaling + Softmax over top-K candidates on CPU
+    let inv_temp = 1.0 / cfg.temperature;
+    let scaled_vals: Vec<f32> = vals.iter().map(|&v| v * inv_temp).collect();
+    let max_val = scaled_vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let mut candidates: Vec<(i32, f32)> = ids
         .into_iter()
-        .zip(vals.into_iter())
+        .zip(scaled_vals.into_iter())
         .map(|(id, v)| (id, (v - max_val).exp()))
         .collect();
 
@@ -108,6 +109,7 @@ fn sample_next_token_gpu(
     }
 
     // 5. Top-P (Nucleus) Filtering
+
     candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     if cfg.top_p < 1.0 {
         let mut cumulative = 0.0;
@@ -136,6 +138,7 @@ fn sample_next_token_gpu(
 
     Tensor::<1, Int>::from_ints([chosen].as_slice(), device).unsqueeze_dim::<2>(0)
 }
+
 
 /// Commands:
 /// /reset => fresh conversation
