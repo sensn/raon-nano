@@ -61,19 +61,19 @@ impl TextModel {
         let full_mask = if seq_len == 1 && attention_mask.is_none() {
             None
         } else {
-            let causal_mask = Tensor::<2, Bool>::triu_mask(
-                [seq_len, total_len],
-                (kv_len + 1) as i64,
-                device,
-            )
-            .unsqueeze_dims::<4>(&[0, 1]);
+                                  let causal_mask = Tensor::<2, Bool>::triu_mask(
+              [seq_len, total_len],
+              (kv_len + 1) as i64,
+              device,
+          )
+          .unsqueeze_dims::<4>(&[0, 1]);
 
-            match &attention_mask {
-                Some(pad_mask) => {
-                    Some(pad_mask.clone().unsqueeze_dims::<4>(&[1, 2]) | causal_mask)
-                }
-                None => Some(causal_mask.expand([batch_size, 1, seq_len, total_len])),
-            }
+          match &attention_mask {
+              Some(pad_mask) => {
+                  Some(pad_mask.clone().unsqueeze_dims::<4>(&[1, 2]) | causal_mask)
+              }
+              None => Some(causal_mask.expand([batch_size, 1, seq_len, total_len])),
+          }
         };
 
         let linear_mask = attention_mask.clone().map(AttentionMask::Linear);

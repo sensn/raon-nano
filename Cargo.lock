@@ -1491,9 +1491,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6771aaf352fe75a51cca12f1dae179fc473adc8e9f6fdfe081f70f6db0407465"
+checksum = "7d44bb3fb8559ef4e7e107df09df37b7f5a5a7d45ab063148a0d25c1cdd13990"
 dependencies = [
  "cubecl-core",
  "cubecl-cpu",
@@ -1510,9 +1510,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-common"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03ac43ffb8e2ab694c40228b7daad970b8b9ae52454820df8be044d88eaf191e"
+checksum = "7ec818209d97ad8f62e4ac9bb22c15f8ed8301698d46d61a92721d28f2a3f5c9"
 dependencies = [
  "bytemuck",
  "cfg_aliases",
@@ -1535,9 +1535,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-core"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b54adf9fdb2dc427e5d1fa88df81c47d0d2e2de1cda9fbedd0279f2496230ffa"
+checksum = "5ae7fef8923f1362f3d211b93144097744f2e46232d9a63f99858480c492a2ed"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -1565,9 +1565,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cpp"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0eedcce82bb0e13ce11909eb1a69e152002a7e40a7fa80f71ef2acc86172017"
+checksum = "d89bf5c2b694af7e5316e37bc5fd9056a7c855b64772763aae0924bfcc3319e6"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1589,9 +1589,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cpu"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02bc6f728bab8ec2c34e04b01277cb23bb57444fb3b784a6a6767073c5b1d881"
+checksum = "a5622ec8466f1b1373c5b0e2e420f30a9b49ad06b1919232daaefb748d77941a"
 dependencies = [
  "bytemuck",
  "crossbeam-utils",
@@ -1612,9 +1612,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cuda"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea2ef9d71d53570eacb347b8cc732ac43df81c0def6d90e4ce7a430b6bf5ddb0"
+checksum = "1d55b98f35f8e9fe6ec8a9b870100fb841a995b866ea3ca1a750d05c96fafc06"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1633,9 +1633,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-environment"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8433a9d0b682c2a132c3c7b71632a23ba1f0663316e82278720fe56f8e3036c3"
+checksum = "d47cca02047e7b3ceae0b53dc544887f48408cc6f670b0a911b42db83caabea3"
 dependencies = [
  "async-channel",
  "backtrace",
@@ -1672,9 +1672,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-hip"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25433c1ab0dcf471a8ea0ca3f18da545e806f310d07687f638acc482dbda8728"
+checksum = "607ca44da0530e6634527a81abd7d2cc389be54e35e13ca3d5465ce747716362"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1705,9 +1705,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-ir"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2ad4a314873d57982a69ae680befc183b9d23d473d5d76a7a77b20e6c4e3c0b"
+checksum = "9714b8124a7736c9c694e23944048e77d6c1b33f3de8d13379a3a02d497eb0f5"
 dependencies = [
  "bumpalo",
  "cubecl-common",
@@ -1737,9 +1737,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-llvm"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "020c9587b0135d25050994baa988aed4bf0be8c1d6678bfa023af84de1d28709"
+checksum = "b90d4056b3b4829f4c4830b35a4deb045728535ab5c757a2d7c77fa195f322b9"
 dependencies = [
  "cc",
  "cubecl-core",
@@ -1757,9 +1757,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-macros"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cec5fdd278502f85e20d2f54eab8b239724d15b5ebd975b2b248434bc1a8ce90"
+checksum = "0c67962ecb52dc6fd493df1ef6c01990bc8c98a29039765a5e58bef00d9ab304"
 dependencies = [
  "darling 0.24.1",
  "derive-new",
@@ -1775,9 +1775,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-macros-internal"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "793a11ea188f1c5acf412ba7e97306e7104e09c44d94988bedabf5b685571fc2"
+checksum = "450576459be780afa4158ed3b2481935342834df79cd2293928b223044056f37"
 dependencies = [
  "darling 0.24.1",
  "inflections",
@@ -1788,9 +1788,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-metal"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea22ac0ae26d4c81c6e7a7715c155acf749e89bbd615ef00717c6555a278a53a"
+checksum = "888e4a690a66a484e8fec9e61598b0af1c44a6af20fed64d7c8fd4e628843d64"
 dependencies = [
  "block2",
  "bytemuck",
@@ -1813,9 +1813,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-monitoring"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3104ef97b3c48d147fc5873986291805ebec437ef7af4f21834704361521993"
+checksum = "41a159090b55e83641a823b6ea1dc1f205db0931e59210cc19e329a7d256b481"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -1827,9 +1827,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-opt"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41aa9e7e971bdad5317983671ada61e9ee55d2638355908bf4ae30296d936ded"
+checksum = "156c1d3b476cf1465680361d8b0eebe6ab76b4a944dc10ecccf53abaf8af6c75"
 dependencies = [
  "cubecl-common",
  "cubecl-core",
@@ -1850,9 +1850,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-runtime"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7bd4d2a04614662124252b9374c0bdcc140fb502a3a42b2270d2549c07c064a"
+checksum = "cc18c95e3b851f50f807c40056e02b70d46773ca478b97ae4e93516d97cf9933"
 dependencies = [
  "buildid",
  "bytemuck",
@@ -1881,9 +1881,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-server"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07a078dba6d5fa078895e44edad6518075ea46ba5cae9edaaadb8f8ad2f66393"
+checksum = "c8494d0b834cd9319ea0b0a6c756f7b163ad94a096d964cb91b9d1e0757b3295"
 dependencies = [
  "buildid",
  "bytemuck",
@@ -1910,9 +1910,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-spirv"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "724fb0f24ca4f0f1f6a5b19b863ce4b45b8ef89a71d857fa365595b32801c2d6"
+checksum = "eabaf3f18aa0649f023796e9207dfb9679cdf6aee9c14fde148af4d0d2b44733"
 dependencies = [
  "bitflags",
  "cubecl-common",
@@ -1934,9 +1934,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-std"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87945d1421224fee7d052f3b71151b5fe960694e44564a1655ef5fe7f334d3f1"
+checksum = "7f38816234f4a864ae06587dc3430a4d75eeaac3aa53a9a14cfa5d25295a8da9"
 dependencies = [
  "cubecl-common",
  "cubecl-core",
@@ -1952,9 +1952,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-wgpu"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c74b39d21d09cb09de098666bf295be1e6019ea5074e3283dde687e9bd26b77"
+checksum = "413caaf7eaf52cb5922f1e9e766fea404fd1dd549d10f3500e22b61c70b63a10"
 dependencies = [
  "ash",
  "bytemuck",
@@ -1986,9 +1986,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-zspace"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "016f2b03023e732a24a95f91188816f11289dc41a3edcd23af9a2d24852ad697"
+checksum = "30b3a4ad34a20287783a2c9859322e86980bcf166bac5bce0e0febe7c267f470"
 dependencies = [
  "derive-new",
  "serde",

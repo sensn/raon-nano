@@ -1126,6 +1126,7 @@ impl RaonMLA {
             None,
             AttentionModuleOptions {
                 scale: Some(self.softmax_scale as f64),
+                is_causal: false,
                 ..Default::default()
             },
         ); // [B, H, T, v_dim]
