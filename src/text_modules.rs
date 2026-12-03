@@ -868,8 +868,10 @@ impl RaonRDA {
             let ratio = (log_sigmoid(beta_raw.clone()) - log_sigmoid(beta_raw + rda_delta)).exp();
             let v = v * ratio.unsqueeze_dim::<4>(3);
 
-            let (out, final_state) =
-                burn_chunkwise_rda(q, k, v, log_alpha, beta, recurrent_state, RDA_CHUNK_SIZE);
+            //let (out, final_state) =  burn_chunkwise_rda(q, k, v, log_alpha, beta, recurrent_state, RDA_CHUNK_SIZE);
+                        let (out, final_state) =
+                burn_recurrent_rda(q, k, v, log_alpha, beta, recurrent_state);
+
 
             if let Some(c) = cache.as_mut() {
                 c.recurrent_states[self.layer_idx] = Some(final_state);

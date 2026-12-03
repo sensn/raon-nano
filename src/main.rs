@@ -28,7 +28,7 @@ const IM_END: &str = "<|im_end|>";
 
 fn main() {
   //  _quantize_and_save();
-    chat();
+   chat();
 }
 
 
@@ -718,7 +718,9 @@ fn _load_shards(
             .with_key_remapping(r"^model\.", "")
             .with_key_remapping(rda_rule, "${1}linear_attn.")
             // The checkpoint capitalises the decay parameter.
-            .with_key_remapping(r"(\.)(a_log)$", "${1}A_log")
+            // The checkpoint capitalises `A_log`; remap it to the module's `a_log` field.
+            .with_key_remapping(r"(\.)(A_log)$", "${1}a_log")
+
             .match_all()
             .allow_partial(true)
     };
