@@ -1,6 +1,6 @@
 # A Rust inference engine for Krafton/raon-nano with custom CubeCL kernels
 
-Local inference for the **Krafton/raon-nano** text model, following the structure of the [inventwithdean/Qwen-3.5](https://github.com) example, in Rust on top of
+Local inference for the **Krafton/raon-nano** text model, following the structure of the [inventwithdean/Qwen-3.5](https://github.com/inventwithdean/Qwen-3.5) example, in Rust on top of
 [Burn](https://github.com) and [CubeCL](https://github.com),
 running on the GPU through `wgpu`.
 
