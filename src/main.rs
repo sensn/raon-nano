@@ -157,7 +157,7 @@ fn chat() {
     let model = model.load_file("./model.bpk");
     println!("Loading tokenizer...");
     let tokenizer = Tokenizer::from_file("tokenizer.json").expect("Failed to load tokenizer.json");
-    eprintln!("debug encode: {:?}", tokenizer.encode("<|im_start|>user\nhi<|im_end|>", false).unwrap().get_ids());
+    //eprintln!("debug encode: {:?}", tokenizer.encode("<|im_start|>user\nhi<|im_end|>", false).unwrap().get_ids());
 
     
 
@@ -175,9 +175,9 @@ fn chat() {
     let stop = |id: u32| id == im_end_id || eos_ids.contains(&id);
 
     println!("raon-1-nano chat - up to {max_output_tokens} new tokens per reply.");
-    println!("Commands: /reset (new conversation), /exit (quit)");
-   println!("Sampler:  /params, /temp <f32>, /pres <f32>, /think_pres <f32>, /top_p <f32>, /top_k <usize>");
-    println!("Thinking:  /think");
+     println!("Commands: /reset (new conversation), /system [prompt], /system_inject <msg>, /exit (quit)");
+    println!("Sampler:  /params, /temp <f32>, /pres <f32>, /top_p <f32>, /top_k <usize>");
+    println!("Thinking: /think");
 
     let mut system = "You are a helpful assistant.".to_string();
     let mut cache = Cache::new(config.num_hidden_layers);
@@ -199,7 +199,7 @@ fn chat() {
 
     };
         let mut enable_thinking = true;
-        let think_end_id = tokenizer.token_to_id("</think>").unwrap_or(u32::MAX);
+       // let think_end_id = tokenizer.token_to_id("</think>").unwrap_or(u32::MAX);
                 
     loop {
         let mut line = String::new();
