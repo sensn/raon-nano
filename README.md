@@ -1,7 +1,6 @@
 # A Rust inference engine for Krafton/raon-nano with custom CubeCL kernels
 
-Local inference for the **Krafton/raon-nano** text model, following the structure of the
-`Qwen-3.5` example, in Rust on top of
+Local inference for the **Krafton/raon-nano** text model, following the structure of the [inventwithdean/Qwen-3.5](https://github.com/inventwithdean/Qwen-3.5) example, in Rust on top of
 [Burn](https://github.com/tracel-ai/burn) and [CubeCL](https://github.com/tracel-ai/cubecl),
 running on the GPU through `wgpu`.
 
@@ -12,70 +11,6 @@ cargo run --release
 Tested on **AMD Ryzen 5 2500U with Radeon Vega 8 RX Mobile GFX iGPU** (shared system RAM, wavefront 64) over `wgpu`.
 
 ![Raon-nano q8 writing a poem in the terminal.](images/image.png)
-
----
-
-## Performance & Optimization Summary
-
-Fusing single-token decode (`B = 1, T = 1`) paths into custom CubeCL kernels eliminates hundreds of intermediate `wgpu` dispatches, uncoalesced memory reads, and KV-cache reallocation copies per token—pushing single-stream decode from **~0.6–2.2 tok/s up to 6.0 tok/s** on the AMD Radeon Vega 8 Mobile iGPU:
-
-| Metric | Before (Unfused / Initial) | After (Fused CubeCL) | Improvement |
-| :--- | :---: | :---: | :---: |
-| **Decode Throughput** | `~2.2 tok/s` (`0.6–0.7 tok/s` initial) | **`6.0 tok/s`** | **2.7x faster** |
-| **`[diag tok 2]` Step Time** | `1092.7 ms` | **`286.3 ms`** | **3.8x faster** |
-| **First-Turn `attn` (`[diag tok 2]`)** | `478.1 ms` | **`96.3 ms`** | **5.0x faster** |
-| **Steady-State `attn` (24 layers)** | `132.9 ms` | **`96.3–97.4 ms`** | **-36 ms/tok** |
-| **`mhc` Routing & Mixing (48 sites)** | `~385.0 ms` | **`87.7 ms`** | **4.4x faster** |
-| **`mlp` SwiGLU (24 layers)** | `~110.0 ms` | **`51.9 ms`** | **2.1x faster** |
-| **`ple_gate` (24 layers)** | `~85.0 ms` | **`21.1 ms`** | **4.0x faster** |
-
----
-
-## Code Structure
-
-```text
-raon-nano/
-├── Cargo.toml
-├── model.bpk               # Offline-quantized Q8F checkpoint (~3.2 GiB)
-└── src/
-    ├── main.rs             # CLI chat loop, sampler, _quantize_and_save(), and RAON_DIAG=1 profiler
-    ├── model.rs            # TextForCausalLM & TextModel forward passes, tied Q8 LM head
-    ├── text_config.rs      # Hardcoded Raon-1-nano architecture config (24 layers, 4-stream mHC, PLE)
-    ├── text_modules.rs     # DecoderLayer, RaonMHC, RaonRDA, RaonMLA, RaonMLP, PerLayerInputGate, Cache
-    └── kernels.rs          # Custom CubeCL kernels & Burn Fusion backend extension trait
-```
-
----
-
-## Custom CubeCL Kernels (`src/kernels.rs`)
-
-All custom kernels are registered through `#[backend_extension(Cube, Fusion)] pub trait CustomKernels` and dispatched automatically on single-token decode (`seq_len == 1`), falling back to standard Burn ops for multi-token prefill:
-
-### 1. Quantized Q8F & F32 GEMV / Embedding Kernels
-* **`q8_gemv_partial_sum` / `q8_gemv_sum_reduction_kernel`**: Split-K Q8F (`per_block([64])`) matrix-vector multiplication for single-token projections.
-* **`q8_gemv_4way_partial_sum_kernel`**: Packs the four `RaonRDA` Q8F input projections (`q_proj`, `k_proj`, `v_proj`, `g_proj`) into a single GEMV pass sharing `hidden_states` in L1 cache.
-* **`q8_gemv_2way_partial_sum_kernel` + `q8_swiglu_reduction_kernel`**: Fuses `RaonMLP` `gate_proj`, `up_proj`, and `silu(gate) * up` reduction into one pass.
-* **`f32_gemv_partial_sum` / `f32_gemv_t_partial_sum`**: Split-K F32 GEMVs for small per-tensor / unquantized projections (`b_proj`, `rda_w_proj`, `f_a_proj`).
-* **`q8_embedding_lookup` / `q8_ple_lookup` / `q8_lm_head`**: Direct Q8F table lookups and tied vocabulary projection without full-buffer dequantization.
-
-### 2. Manifold-Constrained Hyper-Connections (`RaonMHC`)
-* **`mhc_dots_kernel` + `mhc_route_agg_norm_kernel`**: Parallelizes the 17 selector dot products (`phi_pre`, `phi_post`, `phi_z`) across 17 workgroups, then computes the Helmert-basis chart projection (`h_res`), stream aggregation (`h_pre @ stream`), and layer `RMSNorm` in shared memory.
-* **`mhc_mix_kernel`**: Fuses residual stream mixing (`h_res @ stream + h_post * branch_out`) across all 4 streams and `1536` channels in a single pass.
-
-### 3. Raon Delta Attention (`RaonRDA` — 18 Linear Attention Layers)
-* **`rda_prep_step_kernel`**: Runs one workgroup per attention head to fuse causal depthwise `ShortConv1d` + `SiLU`, in-place `conv_state` shift, per-head L2 normalization (`q`, `k`), decay (`log_alpha`), `beta`, and RDA value scaling (`v_ratio`).
-* **`rda_recurrent_step_kernel`**: Fuses the delta-rule recurrent state decay, rank-1 error update, and query readout per head.
-* **`head_rmsnorm_gate_kernel`**: Fuses per-head `o_norm` `RMSNorm` and `sigmoid(gate)` multiplication before `o_proj`.
-
-### 4. Gated Multi-Head Latent Attention (`RaonMLA` — 6 Full Attention Layers)
-* **`mla_dual_rmsnorm_kernel`**: Fuses `q_a_layernorm` and `kv_a_layernorm` into a single shared-memory pass.
-* **`mla_kv_append_kernel`**: Builds `[k_nope | k_pe]` and appends the new K/V step directly to the KV cache without intermediate slices, expands, or `Tensor::cat` copies.
-* **`mla_decode_attn_gate_kernel`**: Computes single-token online-softmax attention across cached keys/values and applies the optional `sigmoid` output gate per head.
-
-### 5. Per-Layer Input Gating (`PerLayerInputGate`) & Sampling
-* **`ple_gate_up_kernel`**: Parallelizes 4-stream mean pooling, `gate` projection, approximate `GELU`, and `layer_input` gating across `width` (`256`) workgroups.
-* **`ple_gate_down_proj_kernel` + `ple_gate_norm_add_kernel`**: Runs memory-coalesced down-projection across `dim` (`1536`) workgroups, followed by `RMSNorm` and residual addition across all 4 streams.
-* **`argmax_partial_kernel` + `argmax_final`**: Two-stage GPU argmax for greedy decoding (`temp == 0.0`).
 
 ---
 
@@ -258,6 +193,73 @@ TextModel::forward runs the token embedding through
 kernels::q8_embedding_lookup, and PerLayerInputs::forward gathers the per-layer input
 table through kernels::q8_ple_lookup. Both read Q8F weights with one scale per 64-wide
 block along the row, so the table's row width (24 × 256 = 6144) divides by 64 cleanly.
+
+
+
+## Performance & Optimization Summary
+
+Fusing single-token decode (`B = 1, T = 1`) paths into custom CubeCL kernels eliminates hundreds of intermediate `wgpu` dispatches, uncoalesced memory reads, and KV-cache reallocation copies per token—pushing single-stream decode from **~0.6–2.2 tok/s up to 6.0 tok/s** on the AMD Radeon Vega 8 Mobile iGPU:
+
+| Metric | Before (Unfused / Initial) | After (Fused CubeCL) | Improvement |
+| :--- | :---: | :---: | :---: |
+| **Decode Throughput** | `~2.2 tok/s` (`0.6–0.7 tok/s` initial) | **`6.0 tok/s`** | **2.7x faster** |
+| **`[diag tok 2]` Step Time** | `1092.7 ms` | **`286.3 ms`** | **3.8x faster** |
+| **First-Turn `attn` (`[diag tok 2]`)** | `478.1 ms` | **`96.3 ms`** | **5.0x faster** |
+| **Steady-State `attn` (24 layers)** | `132.9 ms` | **`96.3–97.4 ms`** | **-36 ms/tok** |
+| **`mhc` Routing & Mixing (48 sites)** | `~385.0 ms` | **`87.7 ms`** | **4.4x faster** |
+| **`mlp` SwiGLU (24 layers)** | `~110.0 ms` | **`51.9 ms`** | **2.1x faster** |
+| **`ple_gate` (24 layers)** | `~85.0 ms` | **`21.1 ms`** | **4.0x faster** |
+
+---
+
+## Code Structure
+
+```text
+raon-nano/
+├── Cargo.toml
+├── model.bpk               # Offline-quantized Q8F checkpoint (~3.2 GiB)
+└── src/
+    ├── main.rs             # CLI chat loop, sampler, _quantize_and_save(), and RAON_DIAG=1 profiler
+    ├── model.rs            # TextForCausalLM & TextModel forward passes, tied Q8 LM head
+    ├── text_config.rs      # Hardcoded Raon-1-nano architecture config (24 layers, 4-stream mHC, PLE)
+    ├── text_modules.rs     # DecoderLayer, RaonMHC, RaonRDA, RaonMLA, RaonMLP, PerLayerInputGate, Cache
+    └── kernels.rs          # Custom CubeCL kernels & Burn Fusion backend extension trait
+```
+
+---
+
+## Custom CubeCL Kernels (`src/kernels.rs`)
+
+All custom kernels are registered through `#[backend_extension(Cube, Fusion)] pub trait CustomKernels` and dispatched automatically on single-token decode (`seq_len == 1`), falling back to standard Burn ops for multi-token prefill:
+
+### 1. Quantized Q8F & F32 GEMV / Embedding Kernels
+* **`q8_gemv_partial_sum` / `q8_gemv_sum_reduction_kernel`**: Split-K Q8F (`per_block([64])`) matrix-vector multiplication for single-token projections.
+* **`q8_gemv_4way_partial_sum_kernel`**: Packs the four `RaonRDA` Q8F input projections (`q_proj`, `k_proj`, `v_proj`, `g_proj`) into a single GEMV pass sharing `hidden_states` in L1 cache.
+* **`q8_gemv_2way_partial_sum_kernel` + `q8_swiglu_reduction_kernel`**: Fuses `RaonMLP` `gate_proj`, `up_proj`, and `silu(gate) * up` reduction into one pass.
+* **`f32_gemv_partial_sum` / `f32_gemv_t_partial_sum`**: Split-K F32 GEMVs for small per-tensor / unquantized projections (`b_proj`, `rda_w_proj`, `f_a_proj`).
+* **`q8_embedding_lookup` / `q8_ple_lookup` / `q8_lm_head`**: Direct Q8F table lookups and tied vocabulary projection without full-buffer dequantization.
+
+### 2. Manifold-Constrained Hyper-Connections (`RaonMHC`)
+* **`mhc_dots_kernel` + `mhc_route_agg_norm_kernel`**: Parallelizes the 17 selector dot products (`phi_pre`, `phi_post`, `phi_z`) across 17 workgroups, then computes the Helmert-basis chart projection (`h_res`), stream aggregation (`h_pre @ stream`), and layer `RMSNorm` in shared memory.
+* **`mhc_mix_kernel`**: Fuses residual stream mixing (`h_res @ stream + h_post * branch_out`) across all 4 streams and `1536` channels in a single pass.
+
+### 3. Raon Delta Attention (`RaonRDA` — 18 Linear Attention Layers)
+* **`rda_prep_step_kernel`**: Runs one workgroup per attention head to fuse causal depthwise `ShortConv1d` + `SiLU`, in-place `conv_state` shift, per-head L2 normalization (`q`, `k`), decay (`log_alpha`), `beta`, and RDA value scaling (`v_ratio`).
+* **`rda_recurrent_step_kernel`**: Fuses the delta-rule recurrent state decay, rank-1 error update, and query readout per head.
+* **`head_rmsnorm_gate_kernel`**: Fuses per-head `o_norm` `RMSNorm` and `sigmoid(gate)` multiplication before `o_proj`.
+
+### 4. Gated Multi-Head Latent Attention (`RaonMLA` — 6 Full Attention Layers)
+* **`mla_dual_rmsnorm_kernel`**: Fuses `q_a_layernorm` and `kv_a_layernorm` into a single shared-memory pass.
+* **`mla_kv_append_kernel`**: Builds `[k_nope | k_pe]` and appends the new K/V step directly to the KV cache without intermediate slices, expands, or `Tensor::cat` copies.
+* **`mla_decode_attn_gate_kernel`**: Computes single-token online-softmax attention across cached keys/values and applies the optional `sigmoid` output gate per head.
+
+### 5. Per-Layer Input Gating (`PerLayerInputGate`) & Sampling
+* **`ple_gate_up_kernel`**: Parallelizes 4-stream mean pooling, `gate` projection, approximate `GELU`, and `layer_input` gating across `width` (`256`) workgroups.
+* **`ple_gate_down_proj_kernel` + `ple_gate_norm_add_kernel`**: Runs memory-coalesced down-projection across `dim` (`1536`) workgroups, followed by `RMSNorm` and residual addition across all 4 streams.
+* **`argmax_partial_kernel` + `argmax_final`**: Two-stage GPU argmax for greedy decoding (`temp == 0.0`).
+
+---
+
 
 5. Tests
 
