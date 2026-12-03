@@ -40,28 +40,63 @@ fn topk_partial_kernel(
     let bid = usize::cast_from(CUBE_POS_X);
     let tid = usize::cast_from(UNIT_POS);
     let zero = 0usize;
-    let total_threads = 256usize * 256usize;
+    let total_threads = 256usize * 256usize; // 65,536 threads cover 262,144 >= 259,840
 
     let mut smem_val = Shared::<[f32]>::new_slice(256usize);
     let mut smem_idx = Shared::<[i32]>::new_slice(256usize);
 
-    // Each thread finds its local best across strided grid
-    let mut best_v = f32::new(-1.0e38f32);
-    let mut best_i = i32::new(-1);
-    let mut idx = bid * 256usize + tid;
-    while idx < vocab {
-        let v = logits[idx];
-        if v > best_v {
-            best_v = v;
-            best_i = i32::cast_from(idx);
-        }
-        idx += total_threads;
+    let base_idx = bid * 256usize + tid;
+
+    let idx0 = base_idx;
+    let mut v0 = f32::new(-1.0e38f32);
+    let mut i0 = i32::new(-1);
+    if idx0 < vocab {
+        v0 = logits[idx0];
+        i0 = i32::cast_from(idx0);
+    }
+
+    let idx1 = base_idx + total_threads;
+    let mut v1 = f32::new(-1.0e38f32);
+    let mut i1 = i32::new(-1);
+    if idx1 < vocab {
+        v1 = logits[idx1];
+        i1 = i32::cast_from(idx1);
+    }
+
+    let idx2 = base_idx + 2usize * total_threads;
+    let mut v2 = f32::new(-1.0e38f32);
+    let mut i2 = i32::new(-1);
+    if idx2 < vocab {
+        v2 = logits[idx2];
+        i2 = i32::cast_from(idx2);
+    }
+
+    let idx3 = base_idx + 3usize * total_threads;
+    let mut v3 = f32::new(-1.0e38f32);
+    let mut i3 = i32::new(-1);
+    if idx3 < vocab {
+        v3 = logits[idx3];
+        i3 = i32::cast_from(idx3);
     }
 
     let out_base = bid * k;
 
-    // Extract top-k items from this workgroup's 256 thread-local winners
     for item in 0..k {
+        let mut best_v = v0;
+        let mut best_i = i0;
+        if v1 > best_v {
+            best_v = v1;
+            best_i = i1;
+        }
+        if v2 > best_v {
+            best_v = v2;
+            best_i = i2;
+        }
+        if v3 > best_v {
+            best_v = v3;
+            best_i = i3;
+        }
+
         smem_val[tid] = best_v;
         smem_idx[tid] = best_i;
         sync_cube();
@@ -85,14 +120,26 @@ fn topk_partial_kernel(
             partial_vals[out_base + item] = win_v;
             partial_ids[out_base + item] = win_i;
         }
-        // Mask out the winning thread's candidate before the next pass
-        if best_i == win_i {
-            best_v = -1.0e38f32;
-            best_i = -1;
+        if i0 == win_i {
+            v0 = -1.0e38f32;
+            i0 = -1;
+        }
+        if i1 == win_i {
+            v1 = -1.0e38f32;
+            i1 = -1;
+        }
+        if i2 == win_i {
+            v2 = -1.0e38f32;
+            i2 = -1;
+        }
+        if i3 == win_i {
+            v3 = -1.0e38f32;
+            i3 = -1;
         }
         sync_cube();
     }
 }
+
 
 #[cube(launch)]
 fn topk_topp_sample_kernel(
@@ -113,7 +160,9 @@ fn topk_topp_sample_kernel(
     let mut top_vals = Shared::<[f32]>::new_slice(64usize);
     let mut top_ids = Shared::<[i32]>::new_slice(64usize);
 
-    let mut picked_mask = u64::new(0i64);
+    // Pure u32 bitmasks (slots 0..31 and 32..63) — avoids u64 emulation bugs on WGSL/RADV
+    let mut mask_lo = u32::new(0i64);
+    let mut mask_hi = u32::new(0i64);
 
     for item in 0..k {
         let mut local_v = f32::new(-1.0e38f32);
@@ -123,8 +172,12 @@ fn topk_topp_sample_kernel(
         let mut slot = usize::new(0i64);
         let mut idx = tid;
         while idx < num_candidates {
-            let bit = 1u64 << u64::cast_from(slot);
-            if (picked_mask & bit) == 0u64 {
+            let is_picked = if slot < 32usize {
+                (mask_lo & (1u32 << u32::cast_from(slot))) != 0u32
+            } else {
+                (mask_hi & (1u32 << u32::cast_from(slot - 32usize))) != 0u32
+            };
+            if !is_picked {
                 let v = partial_vals[idx];
                 if v > local_v {
                     local_v = v;
@@ -160,7 +213,11 @@ fn topk_topp_sample_kernel(
             top_ids[item] = win_i;
         }
         if local_i == win_i && win_i >= 0 {
-            picked_mask = picked_mask | (1u64 << u64::cast_from(local_slot));
+            if local_slot < 32usize {
+                mask_lo = mask_lo | (1u32 << u32::cast_from(local_slot));
+            } else {
+                mask_hi = mask_hi | (1u32 << u32::cast_from(local_slot - 32usize));
+            }
         }
         sync_cube();
     }
@@ -212,6 +269,8 @@ fn topk_topp_sample_kernel(
         output[zero] = chosen;
     }
 }
+
+
 
 
 

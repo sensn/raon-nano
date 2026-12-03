@@ -55,53 +55,14 @@ fn next_rand_f32(state: &mut u64) -> f32 {
 fn sample_next_token_gpu(
     mut logits: Tensor<1>,
     generated: &[u32],
-    think_end_id: u32,
-    enable_thinking: bool,
     device: &Device,
     rng_state: &mut u64,
     cfg: &SamplingConfig,
 ) -> Tensor<2, Int> {
-    // Inside `<think>`, use `think_presence_penalty` to prevent verbatim thought loops
-    // without suppressing digits/identifiers; apply full `presence_penalty` after `</think>`.
-    let (penalty_tokens, effective_penalty) = if enable_thinking {
-        match generated.iter().rposition(|&id| id == think_end_id) {
-            Some(pos) => (&generated[pos + 1..], cfg.presence_penalty),
-            None => (generated, cfg.think_presence_penalty),
-        }
-    } else {
-        (generated, cfg.presence_penalty)
-    };
-
-     // 1. GPU Additive Presence + Frequency Penalty (escalates on repeated tokens to prevent loops)
-    if !penalty_tokens.is_empty() && effective_penalty != 0.0 && cfg.penalty_window > 0 {
-        let mut counts: std::collections::HashMap<i32, usize> =
-            std::collections::HashMap::with_capacity(cfg.penalty_window);
-        for &id in penalty_tokens.iter().rev().take(cfg.penalty_window) {
-            *counts.entry(id as i32).or_insert(0) += 1;
-        }
-
-        if !counts.is_empty() {
-            let mut recent_ids = Vec::with_capacity(counts.len());
-            let mut delta_vals = Vec::with_capacity(counts.len());
-            for (id, freq) in counts {
-                recent_ids.push(id);
-                // First occurrence gets `effective_penalty`; each repeat adds `0.5 * effective_penalty`
-                let scale = 1.0 + 0.5 * (freq.saturating_sub(1) as f32);
-                delta_vals.push(-effective_penalty * scale);
-            }
-          //  let count = recent_ids.len();
-            let indices = Tensor::<1, Int>::from_ints(recent_ids.as_slice(), device);
-            let deltas = Tensor::<1>::from_floats(delta_vals.as_slice(), device);
-            logits = logits.scatter(0, indices, deltas, IndexingUpdateOp::Add);
-        }
-    }
-
-    
-       /*
-             // 1. GPU Additive Presence Penalty (`logits[id] -= effective_penalty` for seen tokens)
-    if !penalty_tokens.is_empty() && effective_penalty != 0.0 && cfg.penalty_window > 0 {
+    // 1. Flat GPU Additive Presence Penalty (matches llama.cpp / KRAFTON generation_config.json)
+    if !generated.is_empty() && cfg.presence_penalty != 0.0 && cfg.penalty_window > 0 {
         let mut seen = std::collections::HashSet::with_capacity(cfg.penalty_window);
-        let recent_ids: Vec<i32> = penalty_tokens
+        let recent_ids: Vec<i32> = generated
             .iter()
             .rev()
             .take(cfg.penalty_window)
@@ -112,22 +73,74 @@ fn sample_next_token_gpu(
         if !recent_ids.is_empty() {
             let count = recent_ids.len();
             let indices = Tensor::<1, Int>::from_ints(recent_ids.as_slice(), device);
-            let deltas = Tensor::<1>::full([count], -effective_penalty, device);
+            let deltas = Tensor::<1>::full([count], -cfg.presence_penalty, device);
             logits = logits.scatter(0, indices, deltas, IndexingUpdateOp::Add);
         }
     }
-*/
-    // 2. Fast Greedy Path (uses your custom CubeCL argmax kernel directly on GPU)
+
+    // 2. Fast Greedy Path (uses custom CubeCL argmax kernel directly on GPU)
     if cfg.temperature <= 0.0 || cfg.top_k == 1 {
         return kernels::argmax(logits).reshape([1, 1]);
     }
 
-    // 3. Fused GPU Top-K + Top-P + Multinomial Sampler (eliminates 259k CPU/GPU sort)
+    // 3. Fused GPU Top-K + Top-P + Multinomial Sampler
     let vocab_len = logits.dims()[0];
     let k = cfg.top_k.clamp(1, 64).min(vocab_len);
     let rand_u01 = next_rand_f32(rng_state);
     kernels::sample_topk_topp(logits, cfg.temperature, cfg.top_p, rand_u01, k).reshape([1, 1])
 }
+
+//CHATML ENCODER
+
+fn encode_chatml_turn(
+    tokenizer: &Tokenizer,
+    im_start_id: u32,
+    im_end_id: u32,
+    turns: usize,
+    system: &str,
+    user_text: &str,
+    enable_thinking: bool,
+) -> Vec<i32> {
+    let mut ids: Vec<i32> = Vec::new();
+    let push_str = |buf: &mut Vec<i32>, s: &str| {
+        if !s.is_empty() {
+            let enc = tokenizer.encode(s, false).unwrap();
+            buf.extend(enc.get_ids().iter().map(|&x| x as i32));
+        }
+    };
+
+    if turns == 0 {
+        ids.push(im_start_id as i32);
+        push_str(&mut ids, &format!("system\n{system}"));
+        ids.push(im_end_id as i32);
+        push_str(&mut ids, "\n");
+    } else {
+        push_str(&mut ids, "\n");
+    }
+
+    ids.push(im_start_id as i32);
+    push_str(&mut ids, &format!("user\n{user_text}"));
+    ids.push(im_end_id as i32);
+    push_str(&mut ids, "\n");
+
+    ids.push(im_start_id as i32);
+    push_str(&mut ids, "assistant\n");
+    if let Some(think_start) = tokenizer.token_to_id("<think>") {
+        ids.push(think_start as i32);
+        if enable_thinking {
+            push_str(&mut ids, "\n");
+        } else if let Some(think_end) = tokenizer.token_to_id("</think>") {
+            ids.push(think_end as i32);
+            push_str(&mut ids, "\n\n");
+        }
+    } else if enable_thinking {
+        push_str(&mut ids, "<think>\n");
+    } else {
+        push_str(&mut ids, "<think></think>\n\n");
+    }
+    ids
+}
+
 
 
 
@@ -137,14 +150,20 @@ fn sample_next_token_gpu(
 fn chat() {
     let device = Device::wgpu(Default::default());
     println!("Initializing raon-1-nano Text Model (chat)");
-    let max_output_tokens = 1024;
+    let max_output_tokens = 4096;
 
     let config = get_text_config();
     let model = TextForCausalLMConfig::new().init(&config, &device);
     let model = model.load_file("./model.bpk");
     println!("Loading tokenizer...");
     let tokenizer = Tokenizer::from_file("tokenizer.json").expect("Failed to load tokenizer.json");
+    eprintln!("debug encode: {:?}", tokenizer.encode("<|im_start|>user\nhi<|im_end|>", false).unwrap().get_ids());
 
+    
+
+   let im_start_id: u32 = tokenizer
+        .token_to_id(IM_START)
+        .expect("tokenizer must contain the start marker");
     let im_end_id: u32 = tokenizer
         .token_to_id(IM_END)
         .expect("tokenizer must contain the end marker");
@@ -160,7 +179,7 @@ fn chat() {
    println!("Sampler:  /params, /temp <f32>, /pres <f32>, /think_pres <f32>, /top_p <f32>, /top_k <usize>");
     println!("Thinking:  /think");
 
-    let system = "You are a helpful assistant.";
+    let mut system = "You are a helpful assistant.".to_string();
     let mut cache = Cache::new(config.num_hidden_layers);
     let mut turns = 0usize;
     let mut total_tokens = 0usize;
@@ -180,7 +199,7 @@ fn chat() {
 
     };
         let mut enable_thinking = true;
-                let think_end_id = tokenizer.token_to_id("</think>").unwrap_or(u32::MAX);
+        let think_end_id = tokenizer.token_to_id("</think>").unwrap_or(u32::MAX);
                 
     loop {
         let mut line = String::new();
@@ -215,6 +234,40 @@ fn chat() {
                 );
                 continue;
             }
+            
+                        "/system" => {
+                println!("(system = {:?})", system);
+                continue;
+            }
+            s if s.starts_with("/system ") => {
+                let new_sys = s["/system ".len()..].trim();
+                if !new_sys.is_empty() {
+                    system = new_sys.to_string();
+                    cache = Cache::new(config.num_hidden_layers);
+                    turns = 0;
+                    total_tokens = 0;
+                    println!("(system updated & conversation reset: {:?})", system);
+                } else {
+                    println!("(usage: /system <new system prompt>)");
+                }
+                continue;
+            }
+            s if s.starts_with("/system_inject ") => {
+                let msg = s["/system_inject ".len()..].trim();
+                if !msg.is_empty() {
+                    let sys_turn = format!("\n{IM_START}system\n{msg}{IM_END}");
+                    let enc = tokenizer.encode(sys_turn.as_str(), false).unwrap();
+                    let ids_i32: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+                    total_tokens += ids_i32.len();
+                    let input_ids = Tensor::<1, Int>::from_ints(ids_i32.as_slice(), &device)
+                        .unsqueeze_dim::<2>(0);
+                    model.forward(input_ids, None, Some(&mut cache));
+                    device.sync().unwrap();
+                    println!("(injected mid-conversation system message)");
+                }
+                continue;
+            }
+
 
             
             "/think" => {
@@ -295,46 +348,29 @@ fn chat() {
         // ChatML SFT protocol of `chat_template.jinja`, text-only assistant turns.
              // enable_thinking = false;
 
-    let text = text.trim();
-let assistant_prefix = if enable_thinking {
-    "<think>\n"
-} else {
-    "<think></think>\n\n"
-};
-
-let turn = if turns == 0 {
-    format!(
-        "{IM_START}system\n{system}{IM_END}\n{IM_START}user\n{text}{IM_END}\n{IM_START}assistant\n{assistant_prefix}"
-    )
-} else {
-    format!("\n{IM_START}user\n{text}{IM_END}\n{IM_START}assistant\n{assistant_prefix}")
-};
-
-
-
-        let encoding = tokenizer.encode(turn.as_str(), false).unwrap();
-        let ids_i32: Vec<i32> = encoding.get_ids().iter().map(|&x| x as i32).collect();
+           let text = text.trim();
+        let ids_i32 = encode_chatml_turn(
+            &tokenizer,
+            im_start_id,
+            im_end_id,
+            turns,
+            &system,
+            text,
+            enable_thinking,
+        );
         let seq_len = ids_i32.len();
         total_tokens += seq_len;
 
         let input_ids =
             Tensor::<1, Int>::from_ints(ids_i32.as_slice(), &device).unsqueeze_dim::<2>(0);
         // Prefill scores every position; the next token is the last row's argmax.
-       
-              let logits = model.forward(input_ids, None, Some(&mut cache));
-      let vocab_size = logits.dims()[2];
-      let last_logits = logits
-          .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
-          .reshape([vocab_size]);
-              let mut next_token = sample_next_token_gpu(
-            last_logits,
-            &[],
-            think_end_id,
-            enable_thinking,
-            &device,
-            &mut rng_state,
-            &sampler,
-        );
+        let logits = model.forward(input_ids, None, Some(&mut cache));
+        let vocab_size = logits.dims()[2];
+        let last_logits = logits
+            .slice([0..1, (seq_len - 1)..seq_len, 0..vocab_size])
+            .reshape([vocab_size]);
+        let mut next_token =
+            sample_next_token_gpu(last_logits, &[], &device, &mut rng_state, &sampler);
 
         // Fold the prefill graph before decoding: the fused kernel keeps its intermediate buffers
         // alive, and the decode step needs room for its own.
@@ -411,7 +447,10 @@ let turn = if turns == 0 {
 
 
             let logits_1d = logits.squeeze_dim::<2>(0).squeeze_dim::<1>(0);
-            next_token = sample_next_token_gpu(
+                     next_token =
+             sample_next_token_gpu(logits_1d, &generated, &device, &mut rng_state, &sampler);
+
+         /*   next_token = sample_next_token_gpu(
                 logits_1d,
                 &generated,
                 think_end_id,
@@ -419,7 +458,7 @@ let turn = if turns == 0 {
                 &device,
                 &mut rng_state,
                 &sampler,
-            );
+            );*/
 
             
         /*    produced += 1;
